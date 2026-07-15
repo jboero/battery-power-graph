@@ -5,5 +5,5 @@
     "shell-version": ["45", "46", "47", "48", "49", "50"],
     "settings-schema": "org.gnome.shell.extensions.battery-power-graph",
     "url": "https://github.com/jboero/battery-power-graph",
-    "version-name": "1.4.0"
+    "version-name": "1.5.0"
 }

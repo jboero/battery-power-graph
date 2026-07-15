@@ -132,8 +132,9 @@ KDE: right-click the widget → **Configure...** · GNOME: **Extensions** app �
 |---------|---------|-------|-------------|
 | Refresh interval | 1 second | 1–300 seconds | How often to poll sysfs |
 | History duration | 10 minutes | 5–1440 minutes | Rolling window for graphs |
-| Battery percentage | On | On/Off | Show percentage next to the panel icon |
+| Battery percentage | Off (KDE) / On (GNOME) | On/Off | Show percentage next to the panel icon |
 | Power profile controls | On | On/Off | Show power profile switcher |
+| System power source | None | PSYS/Package/None | RAPL system watts overlay (KDE only for now) |
 
 ## Uninstall
 

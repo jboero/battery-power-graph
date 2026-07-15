@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.4.0 (2026-07-15)
+## 1.5.0 (2026-07-15)
 
 ### GNOME Shell Support & Monorepo / GNOME Shell 支持与单一仓库
 
@@ -15,6 +15,50 @@
 - **Monorepo restructure**: Plasma widget moved to `plasmoid/`, GNOME extension in `gnome/`
 - Root `install.sh` is now a dispatcher that auto-detects KDE vs GNOME (`--kde` / `--gnome` to force), so the documented `./install.sh` flow keeps working
 - Fixed unresolved merge-conflict markers in README.md and CHANGELOG.md
+- Note: the GNOME extension does not yet include the 1.4.x plasmoid additions (no-battery/RAPL system power, charging-segmented graph) — planned for a future release
+
+---
+
+## 1.4.1 (2026-04-29)
+
+### Compact-representation layout fix
+- Compact systray icon is now strictly square, matching the slot Plasma allocates. The previous layout placed the percentage label as a sibling of the icon in a RowLayout, which expanded horizontally and either overlapped neighbouring tray icons or got clipped by the panel edge.
+- When the percentage is enabled, it now renders as a small centered overlay on top of the battery body (KDE-standard style) with a subtle theme-aware outline so it stays legible against any fill color.
+- `showBatteryPercentage` default flipped to `false` — the tooltip already shows the precise reading on hover, and overlays are off-by-default to keep the icon clean.
+- No-battery compact view also re-laid as a square: profile glyph centered, with an optional watts line stacked below when the percentage toggle is on. Replaces the previous horizontal row that had the same overflow problem on batteryless hosts.
+
+---
+
+## 1.4.0 (2026-04-28)
+
+### No-battery support / 无电池支持
+- Compact representation no longer renders a blank battery icon and "NONE" overflow on machines without a battery; instead shows the active power profile glyph + system watts (RAPL).
+- Header icon switches to "ac-adapter" when no battery is present.
+- `battery-poll.sh` now reports an explicit `has_battery` flag.
+
+### Power profile in icon and tooltip
+- Active power profile (Saver / Balanced / Performance) now overlays the compact battery icon as a small corner glyph and is included in the hover tooltip.
+
+### System power monitoring (RAPL) — user-selectable source
+- Poll script always reads both `psys` (whole-platform) and `package-0` (CPU + iGPU) energy counters from `/sys/class/powercap/intel-rapl:*/`.
+- QML diffs the energy counters over time to derive watts; handles counter wraparound.
+- New "System power source" config dropdown — `PSYS` / `Package` / `None`. **Defaults to `None`** because PSYS scope is firmware-defined and on much Intel client silicon under-reports (sometimes reads lower than the CPU package alone). Users opt in once they verify their hardware reports sane values.
+- Detects EACCES (root-only on modern kernels for CVE-2020-8694 mitigation) and surfaces a "locked" status. Settings dialog includes a copyable udev-rule recipe for users who want to enable it — display-only, no automatic privilege changes.
+- Power graph overlays the selected system reading as a translucent solid line drawn on top of the (now thinner, 1.5px) primary battery line. Small legend strip below the graph when active.
+- Headline readout in Power view shows the selected system metric when available, with a hover tooltip explaining what the number represents in each view, charging vs discharging, and source-specific caveats.
+
+### Charging visualisation
+- Power-graph line is now segmented per data point by charging state — green where the battery is charging, highlight color where discharging — matching the compact battery-icon color scheme.
+- Header readout distinguishes "X.XW → battery" (charging) from "X.XW load" (discharging) and appends "sys X.XW" when RAPL is available.
+- Tooltip rewritten: separate lines for battery state, system power, profile, temperature.
+
+### Hardening
+- `setProfile()` and `setTunedProfile()` now whitelist-check their argument against the parsed available-profiles list before building a shell command. Defense-in-depth — both lists were already sourced from trusted system commands, but this closes any path for an unvetted string to reach the shell.
+
+### Cleanup
+- Resolved unmerged conflict markers in README.md.
+
+---
 
 ## 1.3.0 (2026-03-29)
 

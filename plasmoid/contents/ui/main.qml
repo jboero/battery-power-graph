@@ -27,6 +27,7 @@ PlasmoidItem {
     readonly property color colorBatteryMid: Kirigami.Theme.neutralTextColor
     readonly property color colorPower:      Kirigami.Theme.highlightColor
     readonly property color colorCharging:   Kirigami.Theme.positiveTextColor
+    readonly property color colorPluggedAC:  "#4a90e2"  // blue for AC plugged but not charging / 蓝色表示接通电源但未充电
     readonly property color colorTemp:       "#ff8844"  // warm orange for temperature
     readonly property color colorText:       Kirigami.Theme.disabledTextColor
     readonly property color colorTextBright: Kirigami.Theme.textColor
@@ -43,6 +44,9 @@ PlasmoidItem {
     // ── Data state ───────────────────────────────────────────────────
     property int pollCounter: 0   // counts poll cycles; battery% & temp sample every 10th
     property var batteryHistory: []
+    // powerHistory stores tuples {v, c, p} = {batteryWatts, charging?, systemWatts at sample time}.
+    // Historical points are frozen at the source that was active when sampled — switching
+    // source only affects new samples and the live readouts.
     property var powerHistory: []
     property var tempHistory: []
     property real currentBattery: -1
@@ -50,6 +54,7 @@ PlasmoidItem {
     property real currentTemp: -1       // °C, -1 = unavailable
     property bool isCharging: false
     property bool acPlugged: false
+    property bool hasBattery: true
     property string batteryStatus: "Unknown"
     property real maxPowerSeen: 25.0
     property real maxTempSeen: 60.0     // auto-scales
@@ -59,6 +64,34 @@ PlasmoidItem {
     property real fullCapacity: 0
     property real batteryHealth: 0
     property int cycleCount: -1
+
+    // ── RAPL system-power: PSYS + package, user-selectable ────────────
+    // Both readings are sampled every poll; the user picks which one drives
+    // currentSystemWatts via the raplSource config (psys|package|none).
+    property real lastPsysEnergyUj: -1
+    property real lastPsysTs: -1
+    property real psysMaxUj: -1
+    property real psysWatts: -1            // derived from PSYS deltas; -1 = no reading
+    property string psysStatus: "unavailable"  // "ok" | "locked" | "unavailable"
+
+    property real lastPkgEnergyUj: -1
+    property real lastPkgTs: -1
+    property real pkgMaxUj: -1
+    property real pkgWatts: -1
+    property string pkgStatus: "unavailable"
+
+    // User-selected source label and resolved watts.
+    readonly property string activeRaplSource: plasmoid.configuration.raplSource || "none"
+    readonly property real currentSystemWatts: {
+        if (activeRaplSource === "psys") return psysWatts;
+        if (activeRaplSource === "package") return pkgWatts;
+        return -1;  // "none" → overlay disabled
+    }
+    readonly property string activeRaplStatus: {
+        if (activeRaplSource === "psys") return psysStatus;
+        if (activeRaplSource === "package") return pkgStatus;
+        return "disabled";
+    }
     property int viewMode: 1            // 0 = battery%, 1 = power, 2 = temp
     property string currentProfile: ""   // power-profiles-daemon active profile
     property var availableProfiles: []   // list of available profiles
@@ -73,10 +106,27 @@ PlasmoidItem {
     property int dataVersion: 0
 
     // ── Tooltip & background ─────────────────────────────────────────
-    toolTipMainText: "Battery: " + (currentBattery >= 0 ? Math.round(currentBattery) + "%" : "N/A")
-    toolTipSubText: currentPower.toFixed(1) + "W" +
-        (currentTemp >= 0 ? " · " + currentTemp.toFixed(1) + "°C" : "") +
-        (isCharging ? " ⚡ Charging" : "")
+    toolTipMainText: hasBattery
+        ? "Battery: " + (currentBattery >= 0 ? Math.round(currentBattery) + "%" : "N/A")
+        : (currentSystemWatts >= 0 ? "System: " + currentSystemWatts.toFixed(1) + "W" : "Power Monitor")
+    toolTipSubText: {
+        var lines = [];
+        if (hasBattery) {
+            var w = currentPower.toFixed(1) + "W";
+            if (isCharging) lines.push("⚡ Charging at " + w);
+            else lines.push("Discharging " + w);
+        }
+        if (currentSystemWatts >= 0)
+            lines.push("System: " + currentSystemWatts.toFixed(1) + "W"
+                + (activeRaplSource === "package" ? " (CPU only)" : ""));
+        else if (activeRaplStatus === "locked" && !hasBattery)
+            lines.push("System power locked — see Configure");
+        else if (activeRaplSource === "none")
+            { /* user disabled */ }
+        if (currentTemp >= 0) lines.push(currentTemp.toFixed(1) + "°C");
+        if (currentProfile !== "") lines.push("Profile: " + profileLabel(currentProfile));
+        return lines.join("\n");
+    }
     Plasmoid.backgroundHints: PlasmaCore.Types.DefaultBackground
 
     // ── Shell command ────────────────────────────────────────────────
@@ -106,6 +156,7 @@ PlasmoidItem {
                 root.currentPower = (parsed.power_watts !== undefined) ? parsed.power_watts : 0;
                 root.isCharging = parsed.charging || false;
                 root.acPlugged = parsed.ac_online || false;
+                root.hasBattery = parsed.has_battery !== undefined ? parsed.has_battery : (root.currentBattery >= 0);
                 root.batteryStatus = parsed.status || "Unknown";
                 root.timeToEmpty = parsed.time_to_empty || "";
                 root.timeToFull = parsed.time_to_full || "";
@@ -113,6 +164,39 @@ PlasmoidItem {
                 root.fullCapacity = parsed.full_capacity || 0;
                 root.cycleCount = (parsed.cycle_count !== undefined) ? parsed.cycle_count : -1;
                 root.currentTemp = (parsed.temp_celsius !== undefined) ? parsed.temp_celsius : -1;
+
+                // RAPL — diff μJ against previous sample for watts.
+                // PSYS and package are tracked independently; user config picks which
+                // drives the displayed `currentSystemWatts`.
+                var nowTs = (parsed.poll_ts !== undefined) ? parsed.poll_ts : -1;
+
+                root.psysStatus = parsed.psys_status || "unavailable";
+                root.psysMaxUj = (parsed.psys_max_uj !== undefined) ? parsed.psys_max_uj : -1;
+                var psysE = (parsed.psys_energy_uj !== undefined) ? parsed.psys_energy_uj : -1;
+                if (psysE >= 0 && nowTs > 0 && root.lastPsysEnergyUj >= 0 && root.lastPsysTs > 0) {
+                    var pdt = nowTs - root.lastPsysTs;
+                    var pde = psysE - root.lastPsysEnergyUj;
+                    if (pde < 0 && root.psysMaxUj > 0) pde += root.psysMaxUj;
+                    if (pdt > 0 && pde >= 0) root.psysWatts = pde / pdt / 1000000;
+                } else if (psysE < 0) {
+                    root.psysWatts = -1;
+                }
+                root.lastPsysEnergyUj = psysE;
+                root.lastPsysTs = nowTs;
+
+                root.pkgStatus = parsed.pkg_status || "unavailable";
+                root.pkgMaxUj = (parsed.pkg_max_uj !== undefined) ? parsed.pkg_max_uj : -1;
+                var pkgE = (parsed.pkg_energy_uj !== undefined) ? parsed.pkg_energy_uj : -1;
+                if (pkgE >= 0 && nowTs > 0 && root.lastPkgEnergyUj >= 0 && root.lastPkgTs > 0) {
+                    var kdt = nowTs - root.lastPkgTs;
+                    var kde = pkgE - root.lastPkgEnergyUj;
+                    if (kde < 0 && root.pkgMaxUj > 0) kde += root.pkgMaxUj;
+                    if (kdt > 0 && kde >= 0) root.pkgWatts = kde / kdt / 1000000;
+                } else if (pkgE < 0) {
+                    root.pkgWatts = -1;
+                }
+                root.lastPkgEnergyUj = pkgE;
+                root.lastPkgTs = nowTs;
 
                 // Power profile
                 var pp = parsed.power_profile || "";
@@ -163,9 +247,9 @@ PlasmoidItem {
                     root.batteryHealth = (root.fullCapacity / root.designCapacity) * 100;
                 }
 
-                // Power history: every poll cycle
+                // Power history: every poll cycle, tuple {v, c, p}
                 var ph = root.powerHistory.slice();
-                ph.push(root.currentPower);
+                ph.push({ v: root.currentPower, c: root.isCharging, p: root.currentSystemWatts });
                 if (ph.length > root.maxDataPoints) ph.shift();
                 root.powerHistory = ph;
 
@@ -187,8 +271,10 @@ PlasmoidItem {
                     }
                 }
 
-                if (root.currentPower > root.maxPowerSeen) {
-                    root.maxPowerSeen = Math.ceil(root.currentPower / 5) * 5 + 5;
+                // Auto-scale considers both RAPL sources so switching doesn't clip history.
+                var peak = Math.max(root.currentPower, root.psysWatts, root.pkgWatts);
+                if (peak > root.maxPowerSeen) {
+                    root.maxPowerSeen = Math.ceil(peak / 5) * 5 + 5;
                 }
                 if (root.currentTemp > root.maxTempSeen) {
                     root.maxTempSeen = Math.ceil(root.currentTemp / 10) * 10 + 10;
@@ -221,7 +307,9 @@ PlasmoidItem {
     }
 
     function setProfile(profileName) {
-        // Use powerprofilesctl if available, otherwise gdbus
+        // Defense-in-depth: only accept names from the parsed available list before
+        // building a shell command, so profile strings can't reach the shell unvetted.
+        if (root.availableProfiles.indexOf(profileName) < 0) return;
         profileSetter.connectSource(
             "if command -v powerprofilesctl >/dev/null 2>&1; then " +
             "powerprofilesctl set " + profileName + "; else " +
@@ -244,6 +332,8 @@ PlasmoidItem {
     }
 
     function setTunedProfile(profileName) {
+        // Defense-in-depth: same whitelist pattern as setProfile.
+        if (root.tunedProfileNames.indexOf(profileName) < 0) return;
         tunedSetter.connectSource("tuned-adm profile " + profileName);
     }
 
@@ -257,30 +347,35 @@ PlasmoidItem {
         onTriggered: root.execCommand()
     }
 
-    // ── Compact representation (vertical battery icon for systray) ──
+    // ── Compact representation (square systray icon) ──
+    // Strictly square: width = height. Percentage, when enabled, renders as a
+    // centered overlay on the battery body (KDE-standard style) instead of as
+    // a sibling label that would expand the icon's slot horizontally.
     compactRepresentation: Item {
         id: compactRoot
-        Layout.minimumWidth: Kirigami.Units.iconSizes.medium + 20
         Layout.minimumHeight: Kirigami.Units.iconSizes.medium
-        Layout.preferredWidth: Layout.minimumWidth
+        Layout.minimumWidth: Layout.minimumHeight
         Layout.preferredHeight: Layout.minimumHeight
+        Layout.preferredWidth: Layout.minimumHeight
 
-        RowLayout {
+        // Battery icon canvas — fills the whole compact item.
+        Item {
+            id: batteryIcon
             anchors.fill: parent
-            spacing: 2
+            visible: root.hasBattery
 
-            // Battery icon canvas / 电池图标画布
             Canvas {
-                id: batteryIcon
-                Layout.preferredWidth: height
-                Layout.preferredHeight: parent.height
+                id: batteryCanvas
+                anchors.fill: parent
 
                 property real pct: root.currentBattery
                 property bool charging: root.isCharging
                 property bool plugged: root.acPlugged
+                property string profile: root.currentProfile
                 onPctChanged: requestPaint()
                 onChargingChanged: requestPaint()
                 onPluggedChanged: requestPaint()
+                onProfileChanged: requestPaint()
 
                 onPaint: {
                     var ctx = getContext("2d");
@@ -292,22 +387,24 @@ PlasmoidItem {
                     var lw = Math.max(1, Math.round(Math.min(w, h) * 0.04));
 
                     // ── Horizontal battery body (nub on right) ──
-                    var nubW = Math.max(2, w * 0.06);
-                    var nubH = h * 0.3;
-                    var nubX = w * 0.88;
-                    var nubY = (h - nubH) / 2;
+                    // Main body dimensions / 主体尺寸
+                    var bodyX = w * 0.06;                    // Body X position: 6% from left for proper spacing / 主体 X 位置：距左侧 6% 以获得适当间距
+                    var bodyY = h * 0.25;                    // Body Y position: 25% from top for vertical centering / 主体 Y 位置：距顶部 25% 以垂直居中
+                    var bodyW = w * 0.82;                    // Body width: 82% of canvas width / 主体宽度：画布宽度的 82%
+                    var bodyH = h * 0.5;                     // Body height: 50% of canvas height / 主体高度：画布高度的 50%
+                    var r = Math.max(2, bodyH * 0.25);       // Corner radius: 25% of body height (large rounded corners per design spec) / 圆角半径：主体高度的 25%（大圆角设计）
 
+                    // Positive electrode (nub) - small and delicate on the right side / 正电极 - 右侧小巧精致
+                    var nubW = Math.max(2, w * 0.045);       // Nub width: ~4.5% of canvas width (small and delicate) / 正极宽度：画布宽度的约 4.5%（小巧精致）
+                    var nubH = h * 0.2;                      // Nub height: 20% of canvas height (smaller for better proportion) / 正极高度：画布高度的 20%（更小以获得更好的比例）
+                    var nubX = bodyX + bodyW;                // Nub X position: immediately after battery body / 正极 X 位置：紧接电池主体之后
+                    var nubY = (h - nubH) / 2;               // Nub Y position: vertically centered / 正极 Y 位置：垂直居中
+
+                    // Draw positive electrode first (behind battery body) / 先绘制正电极（在电池主体后面）
                     ctx.beginPath();
                     ctx.roundedRect(nubX, nubY, nubW, nubH, 1, 1);
                     ctx.fillStyle = Kirigami.Theme.textColor.toString();
                     ctx.fill();
-
-                    // Main body / 电池主体
-                    var bodyX = w * 0.06;                    // Body X position: 6% from left / 主体 X 位置：距左侧 6%
-                    var bodyY = h * 0.25;                    // Body Y position: 20% from top for vertical centering / 主体 Y 位置：距顶部 20% 以垂直居中
-                    var bodyW = w * 0.82;                    // Body width: 82% of canvas width / 主体宽度：画布宽度的 82%
-                    var bodyH = h * 0.5;                     // Body height: 60% of canvas height (adjusted for better proportion) / 主体高度：画布高度的 60%（调整以获得更好的比例）
-                    var r = Math.max(2, bodyH * 0.15);       // Corner radius: 15% of body height, minimum 2px / 圆角半径：主体高度的 15%，最小 2 像素
 
                     // Determine border color (always white/text color) / 确定边框颜色（始终为白色/文本颜色）
                     var borderColor = Kirigami.Theme.textColor.toString();
@@ -315,9 +412,12 @@ PlasmoidItem {
                     // Determine fill color based on battery level and charging state / 根据电量和充电状态确定填充颜色
                     var fillColor;
                     
-                    if (root.isCharging || root.acPlugged) {
-                        // Charging or plugged in: green fill / 充电或接通电源：绿色填充
+                    if (root.isCharging) {
+                        // Charging: green fill / 充电中：绿色填充
                         fillColor = root.colorCharging;
+                    } else if (root.acPlugged) {
+                        // AC plugged but not charging: blue fill / 接通电源但未充电：蓝色填充
+                        fillColor = root.colorPluggedAC;
                     } else if (pct <= 20) {
                         // Below 20%: red fill / 20% 以下：红色填充
                         fillColor = root.colorBatteryLow;
@@ -359,22 +459,61 @@ PlasmoidItem {
                     // Icons are intentionally omitted when charging or plugged in
                     // 当充电或接通电源时故意省略图标
                 }
+
+                // Power-profile glyph badge in the bottom-right corner of the battery icon.
+                // Renders only when a profile is active.
+                Text {
+                    visible: root.currentProfile !== ""
+                    text: root.profileGlyph(root.currentProfile)
+                    color: Kirigami.Theme.textColor
+                    font.pixelSize: Math.max(8, parent.height * 0.42)
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.rightMargin: -1
+                    anchors.bottomMargin: -2
+                }
             }
 
-            // Battery percentage label / 电池百分比标签
-            PlasmaComponents.Label {
-                id: percentageLabel
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                visible: root.showBatteryPercentage  // Show/hide based on configuration / 根据配置显示/隐藏
-                verticalAlignment: Text.AlignVCenter
-                horizontalAlignment: Text.AlignLeft
-                text: root.currentBattery >= 0 ? Math.round(root.currentBattery) + "%" : "N/A"
-                font.pixelSize: Math.max(8, parent.height * 0.45)
+            // Optional centered percentage overlay on the battery body (KDE-standard
+            // style). Off by default — the tooltip already shows the precise reading,
+            // and a sibling label would expand the systray slot horizontally.
+            Text {
+                anchors.centerIn: parent
+                visible: root.showBatteryPercentage && root.currentBattery >= 0
+                text: Math.round(root.currentBattery)
+                color: Kirigami.Theme.textColor
+                font.pixelSize: Math.max(7, Math.round(parent.height * 0.36))
                 font.bold: true
-                color: root.isCharging ? root.colorCharging : 
-                       (root.currentBattery <= 20 ? root.colorBatteryLow : 
-                       (root.currentBattery <= 30 ? root.colorBatteryMid : Kirigami.Theme.textColor))
+                // Subtle outline so the digit reads on top of any fill color.
+                style: Text.Outline
+                styleColor: Kirigami.Theme.backgroundColor
+            }
+        }
+
+        // No-battery layout: profile glyph centered, with an optional watts line below
+        // when showBatteryPercentage is enabled. Stacked vertically to keep the systray
+        // slot square instead of expanding horizontally.
+        Column {
+            id: noBatteryStack
+            anchors.centerIn: parent
+            visible: !root.hasBattery
+            spacing: 0
+
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                visible: root.currentProfile !== ""
+                text: root.profileGlyph(root.currentProfile)
+                color: Kirigami.Theme.textColor
+                font.pixelSize: Math.max(10, Math.round(compactRoot.height
+                    * (root.showBatteryPercentage ? 0.5 : 0.7)))
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                visible: root.showBatteryPercentage && root.currentSystemWatts >= 0
+                text: Math.round(root.currentSystemWatts) + "W"
+                color: Kirigami.Theme.textColor
+                font.pixelSize: Math.max(7, Math.round(compactRoot.height * 0.32))
+                font.bold: true
             }
         }
 
@@ -415,7 +554,9 @@ PlasmoidItem {
                 Kirigami.Icon {
                     anchors.centerIn: parent
                     width: 22; height: 22
-                    source: root.isCharging ? "battery-charging" : "battery-full"
+                    source: !root.hasBattery
+                        ? "ac-adapter"
+                        : (root.isCharging ? "battery-charging" : "battery-full")
                     color: root.isCharging ? root.colorCharging : root.batteryColor(root.currentBattery)
                 }
             }
@@ -436,32 +577,72 @@ PlasmoidItem {
             Item { Layout.fillWidth: true }
 
             ColumnLayout {
+                id: headlineCol
                 spacing: 0
+                // In Power view, prefer the selected system reading over the battery
+                // wattage so the big number is non-redundant with the sublabel.
+                readonly property bool powerShowsSystem: root.viewMode === 1 && root.currentSystemWatts >= 0
+
                 PlasmaComponents.Label {
                     Layout.alignment: Qt.AlignRight
                     text: root.viewMode === 0
                         ? (root.currentBattery >= 0 ? Math.round(root.currentBattery) + "%" : "N/A")
                         : root.viewMode === 1
-                        ? root.currentPower.toFixed(1) + "W"
+                        ? (headlineCol.powerShowsSystem
+                            ? root.currentSystemWatts.toFixed(1) + "W"
+                            : root.currentPower.toFixed(1) + "W")
                         : (root.currentTemp >= 0 ? root.currentTemp.toFixed(1) + "°C" : "N/A")
                     font.pixelSize: 22
                     font.weight: Font.Bold
                     font.family: "monospace"
                     color: root.viewMode === 0
                         ? root.batteryColor(root.currentBattery)
-                        : root.viewMode === 1 ? root.colorPower : root.tempColor(root.currentTemp)
+                        : root.viewMode === 1
+                        ? (headlineCol.powerShowsSystem ? root.colorTextBright : root.colorPower)
+                        : root.tempColor(root.currentTemp)
                 }
                 PlasmaComponents.Label {
                     Layout.alignment: Qt.AlignRight
                     text: {
-                        if (root.isCharging && root.timeToFull !== "")
-                            return "⚡ Full in " + root.timeToFull;
-                        if (!root.isCharging && root.timeToEmpty !== "")
-                            return "🔋 " + root.timeToEmpty + " remaining";
-                        return root.currentPower.toFixed(1) + "W draw";
+                        var bits = [];
+                        if (root.hasBattery) {
+                            if (root.isCharging) {
+                                bits.push("⚡ " + root.currentPower.toFixed(1) + "W → battery");
+                                if (root.timeToFull !== "") bits.push("full in " + root.timeToFull);
+                            } else {
+                                bits.push(root.currentPower.toFixed(1) + "W load");
+                                if (root.timeToEmpty !== "") bits.push(root.timeToEmpty + " left");
+                            }
+                        } else if (root.currentSystemWatts >= 0) {
+                            // No battery: still want a sublabel to give context to the big number.
+                            bits.push((root.activeRaplSource === "package" ? "CPU package" : "platform") + " power");
+                        }
+                        return bits.join(" · ");
                     }
                     font: Kirigami.Theme.smallFont
                     color: root.colorText
+                }
+
+                // Hover tooltip explaining what the big number represents in each view.
+                HoverHandler { id: headlineHover }
+                QQC2.ToolTip.visible: headlineHover.hovered
+                QQC2.ToolTip.delay: 400
+                QQC2.ToolTip.text: {
+                    if (root.viewMode === 0)
+                        return i18n("Battery charge level (%) from /sys/class/power_supply/BAT*/capacity.");
+                    if (root.viewMode === 2)
+                        return i18n("Battery temperature (°C) from sysfs / thermal zone.");
+                    // Power view
+                    if (headlineCol.powerShowsSystem) {
+                        if (root.activeRaplSource === "psys")
+                            return i18n("System power (RAPL PSYS) — whole-platform reading. Note: PSYS scope is firmware-defined and on some Intel CPUs under-reports. Switch source in Configure if it looks off.");
+                        return i18n("CPU package power (RAPL package-0) — CPU + iGPU only, excludes display, RAM, NIC, etc. Whole-system draw is not measurable on this hardware; battery power_now reflects total when discharging.");
+                    }
+                    if (root.isCharging)
+                        return i18n("Power flowing into the battery (charge rate). Wall draw is higher due to system consumption + charger losses.");
+                    if (root.activeRaplStatus === "locked")
+                        return i18n("Battery load. System (RAPL) power is locked to root on this kernel — see Configure for the unlock recipe.");
+                    return i18n("Battery load — total power being delivered from the cells to the system.");
                 }
             }
         }
@@ -583,55 +764,119 @@ PlasmoidItem {
                         return;
                     }
 
-                    var lineColor = root.viewMode === 0
-                        ? root.batteryColor(root.currentBattery).toString()
-                        : root.viewMode === 1
-                        ? root.colorPower.toString()
-                        : root.tempColor(root.currentTemp).toString();
-                    var cObj = root.viewMode === 0
-                        ? root.batteryColorObj(root.currentBattery)
-                        : root.viewMode === 1
-                        ? (function() { var c = root.colorPower; return { r: c.r, g: c.g, b: c.b }; })()
-                        : root.tempColorObj(root.currentTemp);
+                    // Power mode stores tuples {v, c, p}; battery%/temp are flat numbers.
+                    var isPower = root.viewMode === 1;
+                    var values = new Array(numPoints);
+                    var charging = isPower ? new Array(numPoints) : null;
+                    var psysVals = isPower ? new Array(numPoints) : null;
+                    var hasPsys = false;
+                    for (i = 0; i < numPoints; i++) {
+                        if (isPower) {
+                            values[i] = data[i].v;
+                            charging[i] = data[i].c;
+                            psysVals[i] = data[i].p;
+                            if (psysVals[i] >= 0) hasPsys = true;
+                        } else {
+                            values[i] = data[i];
+                        }
+                    }
 
-                    // Area gradient
+                    // Pick the headline (current-state) color for area/dot.
+                    var lineColor, cObj;
+                    if (root.viewMode === 0) {
+                        lineColor = root.batteryColor(root.currentBattery).toString();
+                        cObj = root.batteryColorObj(root.currentBattery);
+                    } else if (isPower) {
+                        // Charging → green (matches battery icon); discharging → highlight.
+                        var primary = root.isCharging ? root.colorCharging : root.colorPower;
+                        lineColor = primary.toString();
+                        cObj = { r: primary.r, g: primary.g, b: primary.b };
+                    } else {
+                        lineColor = root.tempColor(root.currentTemp).toString();
+                        cObj = root.tempColorObj(root.currentTemp);
+                    }
+
+                    // Area gradient (uses current-state color)
                     var gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + gh);
                     gradient.addColorStop(0, Qt.rgba(cObj.r, cObj.g, cObj.b, 0.3));
                     gradient.addColorStop(1, Qt.rgba(cObj.r, cObj.g, cObj.b, 0.02));
 
+                    function px(i) { return pad.left + (i / (maxPts - 1)) * gw; }
+                    function py(v) {
+                        var clamped = Math.max(minVal, Math.min(maxVal, v));
+                        return pad.top + gh - ((clamped - minVal) / (maxVal - minVal)) * gh;
+                    }
+
                     // Area
                     ctx.beginPath();
                     for (i = 0; i < numPoints; i++) {
-                        x = pad.left + (i / (maxPts - 1)) * gw;
-                        val = Math.max(minVal, Math.min(maxVal, data[i]));
-                        y = pad.top + gh - ((val - minVal) / (maxVal - minVal)) * gh;
+                        x = px(i); y = py(values[i]);
                         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
                     }
-                    var lastX = pad.left + ((numPoints - 1) / (maxPts - 1)) * gw;
+                    var lastX = px(numPoints - 1);
                     ctx.lineTo(lastX, pad.top + gh);
                     ctx.lineTo(pad.left, pad.top + gh);
                     ctx.closePath();
                     ctx.fillStyle = gradient;
                     ctx.fill();
 
-                    // Line
-                    ctx.beginPath();
-                    for (i = 0; i < numPoints; i++) {
-                        x = pad.left + (i / (maxPts - 1)) * gw;
-                        val = Math.max(minVal, Math.min(maxVal, data[i]));
-                        y = pad.top + gh - ((val - minVal) / (maxVal - minVal)) * gh;
-                        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                    // Line — segmented in power mode by charging state, single-color elsewhere.
+                    // Drawn before the PSYS overlay so the system line sits on top.
+                    ctx.lineWidth = 1.5;
+                    if (isPower) {
+                        var dischargeColor = root.colorPower.toString();
+                        var chargeColor = root.colorCharging.toString();
+                        // Walk runs of identical charging state and stroke each as one path.
+                        var runStart = 0;
+                        for (i = 1; i <= numPoints; i++) {
+                            if (i === numPoints || charging[i] !== charging[runStart]) {
+                                ctx.beginPath();
+                                // Anchor segment to the previous run's last point so there's no gap.
+                                var startIdx = runStart === 0 ? 0 : runStart - 1;
+                                ctx.moveTo(px(startIdx), py(values[startIdx]));
+                                for (var j = runStart; j < i; j++) {
+                                    ctx.lineTo(px(j), py(values[j]));
+                                }
+                                ctx.strokeStyle = charging[runStart] ? chargeColor : dischargeColor;
+                                ctx.stroke();
+                                runStart = i;
+                            }
+                        }
+                    } else {
+                        ctx.beginPath();
+                        for (i = 0; i < numPoints; i++) {
+                            x = px(i); y = py(values[i]);
+                            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                        }
+                        ctx.strokeStyle = lineColor;
+                        ctx.stroke();
                     }
-                    ctx.strokeStyle = lineColor;
-                    ctx.lineWidth = 2;
-                    ctx.stroke();
 
-                    // Dot
+                    // PSYS overlay (system power) — solid translucent line on top of the
+                    // battery line so the underlying color shows through where they overlap.
+                    if (isPower && hasPsys) {
+                        ctx.save();
+                        ctx.beginPath();
+                        var psysStarted = false;
+                        for (i = 0; i < numPoints; i++) {
+                            if (psysVals[i] < 0) { psysStarted = false; continue; }
+                            x = px(i); y = py(psysVals[i]);
+                            if (!psysStarted) { ctx.moveTo(x, y); psysStarted = true; }
+                            else ctx.lineTo(x, y);
+                        }
+                        ctx.strokeStyle = Qt.rgba(
+                            Kirigami.Theme.textColor.r,
+                            Kirigami.Theme.textColor.g,
+                            Kirigami.Theme.textColor.b, 0.65).toString();
+                        ctx.lineWidth = 1.5;
+                        ctx.stroke();
+                        ctx.restore();
+                    }
+
+                    // Dot — color reflects current state (charging vs discharging in power mode).
                     if (numPoints > 0) {
-                        var lastVal = data[numPoints - 1];
-                        var dotX = pad.left + ((numPoints - 1) / (maxPts - 1)) * gw;
-                        var dotY = pad.top + gh - ((Math.max(minVal, Math.min(maxVal, lastVal)) - minVal) / (maxVal - minVal)) * gh;
-
+                        var dotX = px(numPoints - 1);
+                        var dotY = py(values[numPoints - 1]);
                         ctx.beginPath();
                         ctx.arc(dotX, dotY, 6, 0, 2 * Math.PI);
                         ctx.fillStyle = Qt.rgba(cObj.r, cObj.g, cObj.b, 0.25);
@@ -643,6 +888,28 @@ PlasmoidItem {
                     }
                 }
             }
+        }
+
+        // Mini legend for the power graph — shown only when PSYS overlay is visible.
+        // Disambiguates the solid (battery/state-colored) line from the dashed system line.
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.largeSpacing
+            visible: root.viewMode === 1 && root.currentSystemWatts >= 0 && fullRep.showStats
+
+            Item { Layout.fillWidth: true }
+            PlasmaComponents.Label {
+                text: (root.isCharging ? "━ → battery" : "━ load")
+                font: Kirigami.Theme.smallFont
+                color: root.isCharging ? root.colorCharging : root.colorPower
+            }
+            PlasmaComponents.Label {
+                text: "━ " + (root.activeRaplSource === "package" ? "CPU package" : "system")
+                font: Kirigami.Theme.smallFont
+                color: root.colorTextBright
+                opacity: 0.65
+            }
+            Item { Layout.fillWidth: true }
         }
 
         // ── Power Profile Switcher ───────────────────────────────────
@@ -808,6 +1075,19 @@ PlasmoidItem {
     }
 
     // ── Helpers ──────────────────────────────────────────────────────
+    function profileLabel(p) {
+        if (p === "power-saver") return "Saver";
+        if (p === "balanced") return "Balanced";
+        if (p === "performance") return "Performance";
+        return p;
+    }
+    function profileGlyph(p) {
+        if (p === "power-saver") return "🔋";
+        if (p === "balanced") return "⚖";
+        if (p === "performance") return "🚀";
+        return "";
+    }
+
     function batteryColor(pct) {
         if (pct < 0) return root.colorText;
         if (pct <= 20) return root.colorBatteryLow;
