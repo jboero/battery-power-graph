@@ -4,14 +4,17 @@
 
 ### GNOME Shell Support & Monorepo / GNOME Shell 支持与单一仓库
 
-- **New: native GNOME Shell extension** (GNOME 45–50) in `gnome/` — a full GJS port of the plasmoid:
-  - Top-bar indicator with Cairo-drawn battery icon and optional percentage
+- **New: native GNOME Shell extension** (GNOME 45–50) in `gnome/` — a full GJS port of the plasmoid at 1.5.0 feature parity:
+  - Top-bar indicator with Cairo-drawn battery icon and percentage (hidden / after icon / inside icon, matching #6)
   - Popup with rolling Battery %, Power (W), and Temperature (°C) graphs
-  - power-profiles-daemon switcher via native D-Bus (`net.hadess.PowerProfiles`)
+  - Charging-aware power graph: line segmented green (charging) / blue (discharging), header reads "X.XW → battery" vs "X.XW load"
+  - RAPL system power overlay (PSYS / Package / None, default None) with wraparound-safe watt derivation, root-locked (CVE-2020-8694) detection, and graph legend
+  - No-battery hosts show the power profile glyph + system watts instead of an empty battery icon
+  - power-profiles-daemon switcher via native D-Bus (`net.hadess.PowerProfiles`) — no shell commands, whitelist-checked
   - TuneD profile submenu when `tuned-adm` is present
   - Stats cards, battery health bar, time-to-empty/full estimates
-  - Reads sysfs directly in GJS — no subprocess spawned per poll
-  - Preferences window (libadwaita) with the same four settings as the plasmoid
+  - Reads sysfs/powercap directly in GJS — no subprocess spawned per poll
+  - Preferences window (libadwaita) with the same settings as the plasmoid
 - **Monorepo restructure**: Plasma widget moved to `plasmoid/`, GNOME extension in `gnome/`
 - Root `install.sh` is now a dispatcher that auto-detects KDE vs GNOME (`--kde` / `--gnome` to force), so the documented `./install.sh` flow keeps working
 - Fixed unresolved merge-conflict markers in README.md and CHANGELOG.md

@@ -41,6 +41,10 @@
     border: 1px solid rgba(128, 128, 128, 0.2);
 }
 
+.bpg-legend {
+    font-size: 9pt;
+}
+
 .bpg-stats {
     spacing: 4px;
 }

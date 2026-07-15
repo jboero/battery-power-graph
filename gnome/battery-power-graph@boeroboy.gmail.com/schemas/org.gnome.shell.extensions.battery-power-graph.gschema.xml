@@ -14,15 +14,26 @@
       <summary>History duration (minutes)</summary>
       <description>Rolling window shown in the graphs.</description>
     </key>
-    <key name="show-battery-percentage" type="b">
-      <default>true</default>
-      <summary>Show battery percentage</summary>
-      <description>Show the battery percentage next to the panel icon.</description>
+    <key name="percentage-position" type="i">
+      <default>1</default>
+      <range min="0" max="2"/>
+      <summary>Battery percentage position</summary>
+      <description>Where to show the battery percentage in the panel: 0 = hidden, 1 = after the icon, 2 = inside the icon.</description>
     </key>
     <key name="show-power-profile" type="b">
       <default>true</default>
       <summary>Show power profile controls</summary>
       <description>Show the power-profiles-daemon switcher in the popup.</description>
+    </key>
+    <key name="rapl-source" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="psys"/>
+        <choice value="package"/>
+      </choices>
+      <default>'none'</default>
+      <summary>System power source (RAPL)</summary>
+      <description>Which RAPL energy counter drives the system-power overlay: psys (whole platform), package (CPU + iGPU only), or none. Defaults to none because PSYS scope is firmware-defined and under-reports on some hardware.</description>
     </key>
   </schema>
 </schemalist>

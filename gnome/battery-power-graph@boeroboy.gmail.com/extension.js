@@ -4,9 +4,11 @@
  *
  * GNOME port of the KDE Plasma widget in ../../plasmoid/.
  * Reads battery data directly from Linux sysfs (/sys/class/power_supply)
- * and renders rolling history graphs with Cairo.
+ * and RAPL energy counters (/sys/class/powercap), and renders rolling
+ * history graphs with Cairo.
  * 此扩展是 KDE Plasma 小部件的 GNOME 移植版本。
- * 直接从 Linux sysfs 读取电池数据，并使用 Cairo 绘制滚动历史图表。
+ * 直接从 Linux sysfs 读取电池数据和 RAPL 能量计数器，
+ * 并使用 Cairo 绘制滚动历史图表。
  *
  * Requires GNOME Shell 45+ (ES modules).
  */
@@ -25,18 +27,26 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const POWER_SUPPLY = '/sys/class/power_supply';
 const THERMAL = '/sys/class/thermal';
+const POWERCAP = '/sys/class/powercap';
 
 // Semantic colors (RGB 0-1), mirroring the Kirigami palette used by the plasmoid
 // 语义颜色（RGB 0-1），对应 Plasma 小部件使用的 Kirigami 调色板
 const COLOR_GREEN  = [0.20, 0.82, 0.48];  // positive  — charging / healthy
 const COLOR_YELLOW = [0.96, 0.68, 0.11];  // neutral   — mid battery
 const COLOR_RED    = [0.88, 0.11, 0.14];  // negative  — low battery / hot
-const COLOR_BLUE   = [0.21, 0.52, 0.89];  // highlight — power (W) graph
+const COLOR_BLUE   = [0.21, 0.52, 0.89];  // highlight — discharge power line
+const COLOR_AC     = [0.29, 0.56, 0.89];  // plugged-in but not charging (#4a90e2)
 const COLOR_ORANGE = [1.00, 0.53, 0.27];  // warm      — temperature graph
 
 const VIEW_BATTERY = 0;
 const VIEW_POWER   = 1;
 const VIEW_TEMP    = 2;
+
+// Battery percentage position (matches the plasmoid's showBatteryPercentage enum)
+// 电池百分比显示位置（与 Plasma 小部件的 showBatteryPercentage 枚举一致）
+const PCT_HIDDEN = 0;
+const PCT_AFTER  = 1;
+const PCT_INSIDE = 2;
 
 const PPD_BUS_NAME = 'net.hadess.PowerProfiles';
 const PPD_OBJECT_PATH = '/net/hadess/PowerProfiles';
@@ -48,6 +58,28 @@ const PPD_IFACE = `
   </interface>
 </node>`;
 const PowerProfilesProxy = Gio.DBusProxy.makeProxyWrapper(PPD_IFACE);
+
+// Unicode profile glyphs — widely supported, no color-emoji font required (#6)
+// Unicode 配置文件字形 — 广泛支持，无需彩色表情字体（#6）
+function profileGlyph(p) {
+    if (p === 'power-saver')
+        return '☘';   // U+2618 SHAMROCK - power saving indicator
+    if (p === 'balanced')
+        return '⚖';   // U+2696 SCALES - balanced/neutral
+    if (p === 'performance')
+        return '⚡';   // U+26A1 HIGH VOLTAGE SIGN - performance boost
+    return '';
+}
+
+function profileButtonLabel(p) {
+    if (p === 'power-saver')
+        return '☘ Saver';
+    if (p === 'balanced')
+        return '⚖ Balanced';
+    if (p === 'performance')
+        return '⚡ Performance';
+    return p;
+}
 
 // ── sysfs helpers / sysfs 辅助函数 ──────────────────────────────────
 
@@ -100,17 +132,58 @@ function formatMinutes(mins) {
     return `${Math.floor(mins / 60)}h ${mins % 60}m`;
 }
 
+// RAPL energy counters. Both psys (whole-platform) and package-N (CPU + iGPU)
+// are read every poll; user config picks which one drives the display.
+// energy_uj is root-only on modern kernels (CVE-2020-8694 / PLATYPUS
+// mitigation) — surface a "locked" status rather than silently failing.
+// RAPL 能量计数器。每次轮询同时读取 psys（整机）和 package-N（CPU + 核显）；
+// 用户配置决定显示哪一个。energy_uj 在现代内核上仅 root 可读 — 显示"locked"状态。
+function readRapl() {
+    const result = {
+        psys: {energy: -1, max: -1, status: 'unavailable'},
+        pkg: {energy: -1, max: -1, status: 'unavailable'},
+    };
+    for (const entry of listDir(POWERCAP)) {
+        if (!entry.startsWith('intel-rapl:'))
+            continue;
+        const base = `${POWERCAP}/${entry}`;
+        const name = readFile(`${base}/name`) ?? '';
+
+        let slot = null;
+        if (name === 'psys')
+            slot = result.psys;
+        else if (name.startsWith('package-') && result.pkg.status !== 'ok')
+            slot = result.pkg;   // first package domain (typically package-0)
+        if (!slot)
+            continue;
+
+        const energy = readNum(`${base}/energy_uj`);
+        if (energy === null) {
+            slot.status = GLib.file_test(`${base}/energy_uj`, GLib.FileTest.EXISTS)
+                ? 'locked' : 'unavailable';
+        } else {
+            slot.energy = energy;
+            slot.max = readNum(`${base}/max_energy_range_uj`) ?? -1;
+            slot.status = 'ok';
+        }
+    }
+    return result;
+}
+
 // Collect one sample — a direct port of plasmoid/contents/scripts/battery-poll.sh
 // 采集一次样本 — battery-poll.sh 的直接移植
 function pollBattery() {
     const data = {
         pct: -1, watts: 0, charging: false, acOnline: false,
-        status: 'Unknown', timeToEmpty: '', timeToFull: '',
+        hasBattery: false, status: 'Unknown', timeToEmpty: '', timeToFull: '',
         designCapacity: 0, fullCapacity: 0, cycleCount: -1, temp: -1,
+        rapl: readRapl(),
+        ts: GLib.get_monotonic_time() / 1e6,   // seconds, for RAPL Δenergy/Δt
     };
 
     const bat = findSupply(['BAT']);
     const ac = findSupply(['AC', 'ADP']);
+    data.hasBattery = bat !== null;
 
     if (bat) {
         data.pct = readNum(`${bat}/capacity`) ?? -1;
@@ -245,12 +318,20 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._data = pollBattery();
         this._pollCounter = 0;
         this._batteryHistory = [];
+        // powerHistory stores tuples {v, c, p} = {batteryWatts, charging?, systemWatts}
+        // Historical points are frozen at the source active when sampled.
+        // powerHistory 存储元组 {v, c, p} = {电池瓦特, 是否充电, 系统瓦特}
         this._powerHistory = [];
         this._tempHistory = [];
         this._maxPowerSeen = 25.0;
         this._maxTempSeen = 60.0;
         this._viewMode = VIEW_POWER;
         this._timeoutId = 0;
+
+        // RAPL delta tracking / RAPL 差分跟踪
+        this._raplPrev = {psys: null, pkg: null};
+        this._raplWatts = {psys: -1, pkg: -1};
+        this._raplStatus = {psys: 'unavailable', pkg: 'unavailable'};
 
         // power-profiles-daemon state / power-profiles-daemon 状态
         this._ppdProxy = null;
@@ -271,8 +352,9 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._settingsIds = [
             this._settings.connect('changed::refresh-interval', () => this._restartTimer()),
             this._settings.connect('changed::history-minutes', () => this._trimHistories()),
-            this._settings.connect('changed::show-battery-percentage', () => this._updateUi()),
+            this._settings.connect('changed::percentage-position', () => this._updateUi()),
             this._settings.connect('changed::show-power-profile', () => this._updateProfileRow()),
+            this._settings.connect('changed::rapl-source', () => this._updateUi()),
         ];
 
         // Refresh immediately whenever the popup opens
@@ -285,7 +367,32 @@ class BatteryGraphIndicator extends PanelMenu.Button {
             }
         });
 
+        // Clean up on the actor 'destroy' signal rather than a destroy()
+        // override: on session teardown the shell disposes actors from C,
+        // and a JS override would never run — leaving the poll timer firing
+        // against disposed widgets.
+        // 通过 actor 的 'destroy' 信号清理：会话关闭时 Shell 从 C 侧销毁
+        // actor，JS 层的 destroy() 覆盖不会执行，轮询定时器会继续触发。
+        this.connect('destroy', () => this._onDestroy());
+
         this._restartTimer();
+    }
+
+    _onDestroy() {
+        this._destroyed = true;
+        if (this._timeoutId) {
+            GLib.source_remove(this._timeoutId);
+            this._timeoutId = 0;
+        }
+        for (const id of this._settingsIds ?? [])
+            this._settings?.disconnect(id);
+        this._settingsIds = [];
+        if (this._ppdProxy && this._ppdChangedId) {
+            this._ppdProxy.disconnect(this._ppdChangedId);
+            this._ppdChangedId = 0;
+        }
+        this._ppdProxy = null;
+        this._settings = null;
     }
 
     get _refreshInterval() {
@@ -301,6 +408,32 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         return Math.max(10, Math.floor(historyMinutes * 60 / this._refreshInterval));
     }
 
+    get _pctPosition() {
+        return this._settings.get_int('percentage-position');
+    }
+
+    // User-selected RAPL source and the derived readings
+    // 用户选择的 RAPL 来源及其派生读数
+    get _raplSource() {
+        return this._settings.get_string('rapl-source');
+    }
+
+    get _systemWatts() {
+        if (this._raplSource === 'psys')
+            return this._raplWatts.psys;
+        if (this._raplSource === 'package')
+            return this._raplWatts.pkg;
+        return -1;
+    }
+
+    get _activeRaplStatus() {
+        if (this._raplSource === 'psys')
+            return this._raplStatus.psys;
+        if (this._raplSource === 'package')
+            return this._raplStatus.pkg;
+        return 'disabled';
+    }
+
     // ── Panel (compact) representation / 面板（紧凑）表示 ────────
     _buildPanel() {
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
@@ -311,6 +444,16 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         });
         this._panelIcon.connect('repaint', area => this._paintPanelIcon(area));
         box.add_child(this._panelIcon);
+
+        // No-battery hosts: show the active power profile glyph (+ system watts)
+        // instead of a meaningless empty battery (parity with plasmoid 1.4.0).
+        // 无电池主机：显示当前电源配置文件字形（+ 系统瓦特）而不是空电池图标。
+        this._panelNoBattLabel = new St.Label({
+            y_align: Clutter.ActorAlign.CENTER,
+            style_class: 'bpg-panel-label',
+            visible: false,
+        });
+        box.add_child(this._panelNoBattLabel);
 
         this._panelLabel = new St.Label({
             y_align: Clutter.ActorAlign.CENTER,
@@ -348,23 +491,27 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         const d = this._data;
         const pct = Math.max(0, Math.min(100, d.pct));
 
-        // Horizontal battery body with nub on the right — same geometry as
-        // the plasmoid's compact icon. / 与 Plasma 紧凑图标相同的电池造型。
+        // Battery body geometry per PR #6: slimmer body, delicate nub
+        // 依照 PR #6 的电池造型：更纤细的主体和精致的正极
         const lw = Math.max(1, Math.round(Math.min(w, h) * 0.08));
-        const nubW = Math.max(2, w * 0.06);
-        const nubH = h * 0.3;
+        const bodyX = w * 0.06, bodyY = h * 0.25;
+        const bodyW = w * 0.85, bodyH = h * 0.45;
+        const r = Math.max(2, bodyH * 0.25);
+        const nubW = Math.max(2, w * 0.045);
+        const nubH = h * 0.2;
+
         setColor(cr, fg);
-        roundedRect(cr, w * 0.88, (h - nubH) / 2, nubW, nubH, 1);
+        roundedRect(cr, bodyX + bodyW, (h - nubH) / 2, nubW, nubH, 1);
         cr.fill();
 
-        const bodyX = w * 0.06, bodyY = h * 0.18;
-        const bodyW = w * 0.78, bodyH = h * 0.64;
-        const r = Math.max(2, bodyH * 0.15);
-
-        // Fill color by state / 按状态确定填充颜色
+        // Fill color by state: charging green, plugged-not-charging blue,
+        // low red, mid yellow, else theme foreground (parity with plasmoid).
+        // 按状态填充：充电绿色，接电未充电蓝色，低电量红色，中等黄色，其余主题色。
         let fill;
-        if (d.charging || d.acOnline)
+        if (d.charging)
             fill = COLOR_GREEN;
+        else if (d.acOnline)
+            fill = COLOR_AC;
         else if (pct <= 20)
             fill = COLOR_RED;
         else if (pct <= 30)
@@ -389,12 +536,47 @@ class BatteryGraphIndicator extends PanelMenu.Button {
             }
         }
 
+        // Optional centered percentage overlay (PCT_INSIDE), with an outline
+        // so the digits read on top of any fill color (parity with plasmoid).
+        // 可选的居中百分比覆盖（内部模式），带轮廓以便在任何填充色上清晰可读。
+        if (this._pctPosition === PCT_INSIDE && d.pct >= 0) {
+            const text = `${Math.round(d.pct)}`;
+            cr.selectFontFace('sans-serif', Cairo.FontSlant.NORMAL, Cairo.FontWeight.BOLD);
+            cr.setFontSize(Math.max(7, Math.round(h * 0.55)));
+            const ext = cr.textExtents(text);
+            const tx = bodyX + bodyW / 2 - ext.width / 2;
+            const ty = h / 2 + ext.height / 2;
+            // GJS cairo lacks textPath — fake the outline with 1px offset
+            // shadows so the digits read on top of any fill color.
+            // GJS cairo 不支持 textPath — 用 1 像素偏移阴影模拟轮廓。
+            cr.setSourceRGBA(0, 0, 0, 0.7);
+            for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+                cr.moveTo(tx + dx, ty + dy);
+                cr.showText(text);
+            }
+            setColor(cr, fg);
+            cr.moveTo(tx, ty);
+            cr.showText(text);
+        }
+
+        // Power-profile glyph badge in the bottom-right corner (parity with 1.4.0)
+        // 右下角的电源配置文件字形徽章（与 1.4.0 保持一致）
+        const glyph = profileGlyph(this._ppdActiveProfile());
+        if (glyph !== '' && this._pctPosition !== PCT_INSIDE) {
+            cr.selectFontFace('sans-serif', Cairo.FontSlant.NORMAL, Cairo.FontWeight.NORMAL);
+            cr.setFontSize(Math.max(8, Math.round(h * 0.55)));
+            const gext = cr.textExtents(glyph);
+            cr.moveTo(w - gext.width - 1, h - 1);
+            setColor(cr, fg);
+            cr.showText(glyph);
+        }
+
         cr.$dispose();
     }
 
     // ── Popup menu / 弹出菜单 ────────────────────────────────────
     _buildMenu() {
-        // Header: icon-less title/status left, big value right
+        // Header: title/status left, big value right
         // 头部：左侧标题/状态，右侧大号数值
         const headerItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         const header = new St.BoxLayout({x_expand: true});
@@ -459,6 +641,20 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         graphItem.add_child(this._graph);
         this.menu.addMenuItem(graphItem);
 
+        // Mini legend for the power graph — shown when the system overlay is active
+        // 功率图的迷你图例 — 系统功率叠加线激活时显示
+        this._legendItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const legendBox = new St.BoxLayout({x_expand: true, style_class: 'bpg-legend'});
+        legendBox.add_child(new St.Widget({x_expand: true}));
+        this._legendBattery = new St.Label({style_class: 'bpg-dim'});
+        legendBox.add_child(this._legendBattery);
+        this._legendSystem = new St.Label({style_class: 'bpg-dim'});
+        legendBox.add_child(this._legendSystem);
+        legendBox.add_child(new St.Widget({x_expand: true}));
+        this._legendItem.add_child(legendBox);
+        this._legendItem.visible = false;
+        this.menu.addMenuItem(this._legendItem);
+
         // Power profile switcher / 电源配置文件切换器
         this._profileItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         this._profileBox = new St.BoxLayout({x_expand: true, style_class: 'bpg-tabs'});
@@ -521,11 +717,22 @@ class BatteryGraphIndicator extends PanelMenu.Button {
                         return;
                     }
                     this._ppdChangedId = proxy.connect('g-properties-changed',
-                        () => this._updateProfileRow());
+                        () => {
+                            this._updateProfileRow();
+                            this._panelIcon.queue_repaint();
+                        });
                     this._updateProfileRow();
                 });
         } catch {
             this._ppdProxy = null;
+        }
+    }
+
+    _ppdActiveProfile() {
+        try {
+            return this._ppdProxy?.ActiveProfile ?? '';
+        } catch {
+            return '';
         }
     }
 
@@ -553,20 +760,15 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         if (!show)
             return;
 
-        const labels = {
-            'power-saver': '🔋 Saver',
-            'balanced': '⚖️ Balanced',
-            'performance': '🚀 Performance',
-        };
         let profiles = this._ppdProfiles();
         if (profiles.length === 0)
             profiles = ['power-saver', 'balanced', 'performance'];
-        const active = this._ppdProxy.ActiveProfile ?? '';
+        const active = this._ppdActiveProfile();
 
         this._profileBox.destroy_all_children();
         for (const profile of profiles) {
             const btn = new St.Button({
-                label: labels[profile] ?? profile,
+                label: profileButtonLabel(profile),
                 style_class: profile === active
                     ? 'button bpg-tab bpg-tab-active'
                     : 'button bpg-tab',
@@ -574,6 +776,11 @@ class BatteryGraphIndicator extends PanelMenu.Button {
                 can_focus: true,
             });
             btn.connect('clicked', () => {
+                // Whitelist check (defense-in-depth, parity with plasmoid 1.4.0) —
+                // only names from the daemon-provided list are ever written back.
+                // 白名单检查（纵深防御）— 只写回守护进程提供的名称。
+                if (!profiles.includes(profile))
+                    return;
                 try {
                     this._ppdProxy.ActiveProfile = profile;
                 } catch {
@@ -624,6 +831,11 @@ class BatteryGraphIndicator extends PanelMenu.Button {
                 ? PopupMenu.Ornament.CHECK
                 : PopupMenu.Ornament.NONE);
             item.connect('activate', () => {
+                // Whitelist check: only names parsed from `tuned-adm list` reach the
+                // subprocess (argv array — no shell involved either way).
+                // 白名单检查：只有从 `tuned-adm list` 解析的名称才会传给子进程。
+                if (!this._tunedProfiles.some(p => p.name === profile.name))
+                    return;
                 runCommand(['tuned-adm', 'profile', profile.name])
                     .then(() => this._refreshTuned(false));
             });
@@ -652,13 +864,36 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._updateUi();
     }
 
+    // Derive watts from RAPL counter deltas, handling wraparound
+    // 从 RAPL 计数器差分推导瓦特，处理回绕
+    _updateRaplWatts(d) {
+        for (const key of ['psys', 'pkg']) {
+            const cur = d.rapl[key];
+            this._raplStatus[key] = cur.status;
+            const prev = this._raplPrev[key];
+            if (cur.energy >= 0 && prev && prev.energy >= 0) {
+                const dt = d.ts - prev.ts;
+                let de = cur.energy - prev.energy;
+                if (de < 0 && cur.max > 0)
+                    de += cur.max;
+                if (dt > 0 && de >= 0)
+                    this._raplWatts[key] = de / dt / 1e6;
+            } else if (cur.energy < 0) {
+                this._raplWatts[key] = -1;
+            }
+            this._raplPrev[key] = {energy: cur.energy, ts: d.ts};
+        }
+    }
+
     _poll() {
         this._data = pollBattery();
         const d = this._data;
         const max = this._maxDataPoints;
 
-        // Power history: every poll cycle / 功率历史：每次轮询
-        this._powerHistory.push(d.watts);
+        this._updateRaplWatts(d);
+
+        // Power history: every poll cycle, tuple {v, c, p} / 功率历史：每次轮询
+        this._powerHistory.push({v: d.watts, c: d.charging, p: this._systemWatts});
         while (this._powerHistory.length > max)
             this._powerHistory.shift();
 
@@ -677,9 +912,11 @@ class BatteryGraphIndicator extends PanelMenu.Button {
             }
         }
 
-        // Auto-scaling axes / 坐标轴自动缩放
-        if (d.watts > this._maxPowerSeen)
-            this._maxPowerSeen = Math.ceil(d.watts / 5) * 5 + 5;
+        // Auto-scale considers both RAPL sources so switching doesn't clip history
+        // 自动缩放同时考虑两个 RAPL 来源，切换时不会截断历史
+        const peak = Math.max(d.watts, this._raplWatts.psys, this._raplWatts.pkg);
+        if (peak > this._maxPowerSeen)
+            this._maxPowerSeen = Math.ceil(peak / 5) * 5 + 5;
         if (d.temp > this._maxTempSeen)
             this._maxTempSeen = Math.ceil(d.temp / 10) * 10 + 10;
 
@@ -702,9 +939,19 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         if (this._destroyed)
             return;
         const d = this._data;
+        const sysWatts = this._systemWatts;
 
         // Panel / 面板
-        this._panelLabel.visible = this._settings.get_boolean('show-battery-percentage');
+        this._panelIcon.visible = d.hasBattery;
+        this._panelNoBattLabel.visible = !d.hasBattery;
+        if (!d.hasBattery) {
+            const glyph = profileGlyph(this._ppdActiveProfile()) || '⏻';
+            this._panelNoBattLabel.text = sysWatts >= 0
+                ? `${glyph} ${Math.round(sysWatts)}W`
+                : glyph;
+        }
+        this._panelLabel.visible = d.hasBattery &&
+            this._pctPosition === PCT_AFTER;
         this._panelLabel.text = d.pct >= 0 ? ` ${Math.round(d.pct)}%` : ' N/A';
         let panelColor = null;
         if (d.charging)
@@ -717,16 +964,22 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._panelIcon.queue_repaint();
 
         // Header / 头部
-        this._statusLabel.text = d.status;
+        this._statusLabel.text = d.hasBattery ? d.status : 'No battery';
         this._statusLabel.style = d.charging ? this._cssColor(COLOR_GREEN) : '';
 
+        // In Power view, prefer the selected system reading over the battery
+        // wattage so the big number is non-redundant with the sublabel.
+        // 功率视图中优先显示所选系统读数，避免大号数字与副标签重复。
+        const powerShowsSystem = this._viewMode === VIEW_POWER && sysWatts >= 0;
         let value, valueColor;
         if (this._viewMode === VIEW_BATTERY) {
             value = d.pct >= 0 ? `${Math.round(d.pct)}%` : 'N/A';
             valueColor = this._batteryColor(d.pct);
         } else if (this._viewMode === VIEW_POWER) {
-            value = `${d.watts.toFixed(1)}W`;
-            valueColor = COLOR_BLUE;
+            value = powerShowsSystem
+                ? `${sysWatts.toFixed(1)}W`
+                : `${d.watts.toFixed(1)}W`;
+            valueColor = powerShowsSystem ? null : COLOR_BLUE;
         } else {
             value = d.temp >= 0 ? `${d.temp.toFixed(1)}°C` : 'N/A';
             valueColor = this._tempColor(d.temp);
@@ -734,12 +987,26 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._valueLabel.text = value;
         this._valueLabel.style = this._cssColor(valueColor);
 
-        if (d.charging && d.timeToFull !== '')
-            this._subValueLabel.text = `⚡ Full in ${d.timeToFull}`;
-        else if (!d.charging && d.timeToEmpty !== '')
-            this._subValueLabel.text = `🔋 ${d.timeToEmpty} remaining`;
-        else
-            this._subValueLabel.text = `${d.watts.toFixed(1)}W draw`;
+        // Sublabel: charging → "⚡ X.XW → battery · full in TTF";
+        // discharging → "X.XW load · TTE left"; no battery → source context.
+        // 副标签：充电 → 流入电池功率；放电 → 负载功率；无电池 → 来源说明。
+        const bits = [];
+        if (d.hasBattery) {
+            if (d.charging) {
+                bits.push(`⚡ ${d.watts.toFixed(1)}W → battery`);
+                if (d.timeToFull !== '')
+                    bits.push(`full in ${d.timeToFull}`);
+            } else {
+                bits.push(`${d.watts.toFixed(1)}W load`);
+                if (d.timeToEmpty !== '')
+                    bits.push(`${d.timeToEmpty} left`);
+            }
+        } else if (sysWatts >= 0) {
+            bits.push(`${this._raplSource === 'package' ? 'CPU package' : 'platform'} power`);
+        } else if (this._activeRaplStatus === 'locked') {
+            bits.push('system power locked (root-only)');
+        }
+        this._subValueLabel.text = bits.join(' · ');
 
         // Tabs / 标签
         for (const [mode, btn] of this._tabButtons) {
@@ -752,12 +1019,24 @@ class BatteryGraphIndicator extends PanelMenu.Button {
             }
         }
 
+        // Legend under the power graph / 功率图下方的图例
+        const showLegend = this._viewMode === VIEW_POWER && sysWatts >= 0;
+        this._legendItem.visible = showLegend;
+        if (showLegend) {
+            this._legendBattery.text = d.charging ? '━ → battery   ' : '━ load   ';
+            this._legendBattery.style = this._cssColor(d.charging ? COLOR_GREEN : COLOR_BLUE);
+            this._legendSystem.text = `━ ${this._raplSource === 'package' ? 'CPU package' : 'system'}`;
+            this._legendSystem.style = '';
+        }
+
         // Stats / 统计
         this._statValues['Battery'].text = d.pct >= 0 ? `${Math.round(d.pct)}%` : 'N/A';
         this._statValues['Battery'].style = this._cssColor(this._batteryColor(d.pct));
-        this._statValues['Status'].text = d.charging
-            ? '⚡ Charging'
-            : d.acOnline ? 'Plugged In' : 'Discharging';
+        this._statValues['Status'].text = !d.hasBattery
+            ? 'AC power'
+            : d.charging
+                ? '⚡ Charging'
+                : d.acOnline ? 'Plugged In' : 'Discharging';
         this._statValues['Status'].style = d.charging ? this._cssColor(COLOR_GREEN) : '';
         this._statValues['Temperature'].text = d.temp >= 0 ? `${d.temp.toFixed(1)} °C` : 'N/A';
         this._statValues['Temperature'].style = this._cssColor(this._tempColor(d.temp));
@@ -822,11 +1101,12 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         }
 
         const mode = this._viewMode;
+        const isPower = mode === VIEW_POWER;
         const maxVal = mode === VIEW_BATTERY ? 100
-            : mode === VIEW_POWER ? this._maxPowerSeen : this._maxTempSeen;
+            : isPower ? this._maxPowerSeen : this._maxTempSeen;
         const minVal = mode === VIEW_TEMP ? 20 : 0;
-        const unit = mode === VIEW_BATTERY ? '%' : mode === VIEW_POWER ? 'W' : '°C';
-        const decimals = mode === VIEW_POWER ? 1 : 0;
+        const unit = mode === VIEW_BATTERY ? '%' : isPower ? 'W' : '°C';
+        const decimals = isPower ? 1 : 0;
 
         // Y-axis labels / Y 轴标签
         cr.selectFontFace('monospace', Cairo.FontSlant.NORMAL, Cairo.FontWeight.NORMAL);
@@ -841,12 +1121,12 @@ class BatteryGraphIndicator extends PanelMenu.Button {
             cr.showText(text);
         }
 
-        const data = mode === VIEW_BATTERY ? this._batteryHistory
-            : mode === VIEW_POWER ? this._powerHistory : this._tempHistory;
-        const numPoints = data.length;
+        const raw = mode === VIEW_BATTERY ? this._batteryHistory
+            : isPower ? this._powerHistory : this._tempHistory;
+        const numPoints = raw.length;
         const maxPts = this._maxDataPoints;
         // Battery% & temp are sampled 10× less often / 电量与温度采样频率低 10 倍
-        const intervalSec = mode === VIEW_POWER
+        const intervalSec = isPower
             ? this._refreshInterval
             : this._refreshInterval * 10;
 
@@ -883,9 +1163,34 @@ class BatteryGraphIndicator extends PanelMenu.Button {
             return;
         }
 
-        const lineColor = (mode === VIEW_BATTERY
-            ? this._batteryColor(d.pct)
-            : mode === VIEW_POWER ? COLOR_BLUE : this._tempColor(d.temp)) ?? fg;
+        // Power mode stores tuples {v, c, p}; battery%/temp are flat numbers.
+        // 功率模式存储元组 {v, c, p}；电量/温度为纯数值。
+        const values = new Array(numPoints);
+        const charging = isPower ? new Array(numPoints) : null;
+        const sysVals = isPower ? new Array(numPoints) : null;
+        let hasSys = false;
+        for (let i = 0; i < numPoints; i++) {
+            if (isPower) {
+                values[i] = raw[i].v;
+                charging[i] = raw[i].c;
+                sysVals[i] = raw[i].p;
+                if (sysVals[i] >= 0)
+                    hasSys = true;
+            } else {
+                values[i] = raw[i];
+            }
+        }
+
+        // Headline (current-state) color for area/dot. Charging → green,
+        // discharging → blue (matches the battery icon color scheme).
+        // 面积/圆点使用当前状态颜色。充电绿色，放电蓝色（与电池图标配色一致）。
+        let lineColor;
+        if (mode === VIEW_BATTERY)
+            lineColor = this._batteryColor(d.pct) ?? fg;
+        else if (isPower)
+            lineColor = d.charging ? COLOR_GREEN : COLOR_BLUE;
+        else
+            lineColor = this._tempColor(d.temp) ?? fg;
 
         const xAt = i => pad.left + i / (maxPts - 1) * gw;
         const yAt = v => {
@@ -899,9 +1204,9 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         gradient.addColorStopRGBA(1, lineColor[0], lineColor[1], lineColor[2], 0.02);
         for (let i = 0; i < numPoints; i++) {
             if (i === 0)
-                cr.moveTo(xAt(i), yAt(data[i]));
+                cr.moveTo(xAt(i), yAt(values[i]));
             else
-                cr.lineTo(xAt(i), yAt(data[i]));
+                cr.lineTo(xAt(i), yAt(values[i]));
         }
         cr.lineTo(xAt(numPoints - 1), pad.top + gh);
         cr.lineTo(pad.left, pad.top + gh);
@@ -909,20 +1214,64 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         cr.setSource(gradient);
         cr.fill();
 
-        // Line / 折线
-        for (let i = 0; i < numPoints; i++) {
-            if (i === 0)
-                cr.moveTo(xAt(i), yAt(data[i]));
-            else
-                cr.lineTo(xAt(i), yAt(data[i]));
+        // Line — segmented in power mode by charging state, single-color
+        // elsewhere. Drawn before the system overlay so it sits underneath.
+        // 折线 — 功率模式按充电状态分段着色；先绘制以便系统叠加线在其上方。
+        cr.setLineWidth(1.5);
+        if (isPower) {
+            // Walk runs of identical charging state and stroke each as one path.
+            // 遍历充电状态相同的连续区段，每段作为一条路径描边。
+            let runStart = 0;
+            for (let i = 1; i <= numPoints; i++) {
+                if (i === numPoints || charging[i] !== charging[runStart]) {
+                    // Anchor to the previous run's last point so there's no gap.
+                    // 锚定到上一区段的最后一点，避免出现缺口。
+                    const startIdx = runStart === 0 ? 0 : runStart - 1;
+                    cr.moveTo(xAt(startIdx), yAt(values[startIdx]));
+                    for (let j = runStart; j < i; j++)
+                        cr.lineTo(xAt(j), yAt(values[j]));
+                    setColor(cr, charging[runStart] ? COLOR_GREEN : COLOR_BLUE);
+                    cr.stroke();
+                    runStart = i;
+                }
+            }
+        } else {
+            for (let i = 0; i < numPoints; i++) {
+                if (i === 0)
+                    cr.moveTo(xAt(i), yAt(values[i]));
+                else
+                    cr.lineTo(xAt(i), yAt(values[i]));
+            }
+            setColor(cr, lineColor);
+            cr.stroke();
         }
-        setColor(cr, lineColor);
-        cr.setLineWidth(2);
-        cr.stroke();
+
+        // System-power overlay — translucent foreground line on top of the
+        // battery line (parity with the plasmoid's PSYS overlay).
+        // 系统功率叠加线 — 电池线上方的半透明前景色线条。
+        if (isPower && hasSys) {
+            let started = false;
+            for (let i = 0; i < numPoints; i++) {
+                if (sysVals[i] < 0) {
+                    started = false;
+                    continue;
+                }
+                const x = xAt(i), y = yAt(sysVals[i]);
+                if (!started) {
+                    cr.moveTo(x, y);
+                    started = true;
+                } else {
+                    cr.lineTo(x, y);
+                }
+            }
+            setColor(cr, fg, 0.65);
+            cr.setLineWidth(1.5);
+            cr.stroke();
+        }
 
         // Current-value dot / 当前值圆点
         const dotX = xAt(numPoints - 1);
-        const dotY = yAt(data[numPoints - 1]);
+        const dotY = yAt(values[numPoints - 1]);
         setColor(cr, lineColor, 0.25);
         cr.arc(dotX, dotY, 6, 0, 2 * Math.PI);
         cr.fill();
@@ -933,23 +1282,6 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         cr.$dispose();
     }
 
-    destroy() {
-        this._destroyed = true;
-        if (this._timeoutId) {
-            GLib.source_remove(this._timeoutId);
-            this._timeoutId = 0;
-        }
-        for (const id of this._settingsIds ?? [])
-            this._settings.disconnect(id);
-        this._settingsIds = [];
-        if (this._ppdProxy && this._ppdChangedId) {
-            this._ppdProxy.disconnect(this._ppdChangedId);
-            this._ppdChangedId = 0;
-        }
-        this._ppdProxy = null;
-        this._settings = null;
-        super.destroy();
-    }
 });
 
 export default class BatteryPowerGraphExtension extends Extension {

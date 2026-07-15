@@ -25,15 +25,6 @@ This repository is a monorepo with two native implementations sharing the same d
 | [`plasmoid/`](plasmoid/) | KDE Plasma 6.0+ | QML plasmoid |
 | [`gnome/`](gnome/) | GNOME Shell 45+ | GJS extension |
 
-An emoji font pack is required to see buttons as in the screenshots:
-```
-sudo dnf install google-noto-color-emoji-fonts
-```
-or
-```
-sudo apt install fonts-noto-color-emoji
-```
-
 ## Features
 
 - **Triple graph modes** — Battery %, Power (Watts), and Temperature (°C)
@@ -43,6 +34,9 @@ sudo apt install fonts-noto-color-emoji
 - **Temperature monitoring** — reads from sysfs BAT temp or thermal zone fallback
 - **Power profile switching** — integrated power-profiles-daemon controls (Saver/Balanced/Performance)
 - **TuneD profile switching** — optional tuned-adm profile selector when TuneD is present
+- **System power (RAPL)** — optional whole-platform (PSYS) or CPU-package watts overlay on the power graph
+- **Charging-aware graph** — power line colored green while charging, blue while discharging
+- **No-battery support** — desktops show the power profile glyph and system watts instead of an empty battery
 - **Smart time estimates** — time-to-empty and time-to-full calculations
 - **Cycle count display** — battery wear tracking
 - **Panel/tray integration** — custom battery icon with charge level and charging indication
@@ -65,6 +59,7 @@ sudo apt install fonts-noto-color-emoji
 | `/sys/class/power_supply/BAT*/cycle_count` | Charge cycle count |
 | `/sys/class/power_supply/AC*/online` | AC adapter status |
 | `/sys/class/thermal/thermal_zone*/temp` | Thermal zone fallback for temperature |
+| `/sys/class/powercap/intel-rapl:*/energy_uj` | RAPL system/package energy counters (optional; root-locked on modern kernels) |
 
 If `power_now` is unavailable, watts are calculated from `voltage_now × current_now`.
 
