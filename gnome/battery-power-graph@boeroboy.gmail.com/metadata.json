@@ -1,0 +1,9 @@
+{
+    "uuid": "battery-power-graph@boeroboy.gmail.com",
+    "name": "Battery & Power Graph",
+    "description": "Real-time battery level, power consumption, and temperature graphing indicator with rolling history. Reads directly from sysfs — no daemons required. Companion port of the KDE Plasma widget of the same name.",
+    "shell-version": ["45", "46", "47", "48", "49", "50"],
+    "settings-schema": "org.gnome.shell.extensions.battery-power-graph",
+    "url": "https://github.com/jboero/battery-power-graph",
+    "version-name": "1.4.0"
+}

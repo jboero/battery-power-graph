@@ -1,6 +1,21 @@
 # Changelog
 
-=======
+## 1.4.0 (2026-07-15)
+
+### GNOME Shell Support & Monorepo / GNOME Shell 支持与单一仓库
+
+- **New: native GNOME Shell extension** (GNOME 45–50) in `gnome/` — a full GJS port of the plasmoid:
+  - Top-bar indicator with Cairo-drawn battery icon and optional percentage
+  - Popup with rolling Battery %, Power (W), and Temperature (°C) graphs
+  - power-profiles-daemon switcher via native D-Bus (`net.hadess.PowerProfiles`)
+  - TuneD profile submenu when `tuned-adm` is present
+  - Stats cards, battery health bar, time-to-empty/full estimates
+  - Reads sysfs directly in GJS — no subprocess spawned per poll
+  - Preferences window (libadwaita) with the same four settings as the plasmoid
+- **Monorepo restructure**: Plasma widget moved to `plasmoid/`, GNOME extension in `gnome/`
+- Root `install.sh` is now a dispatcher that auto-detects KDE vs GNOME (`--kde` / `--gnome` to force), so the documented `./install.sh` flow keeps working
+- Fixed unresolved merge-conflict markers in README.md and CHANGELOG.md
+
 ## 1.3.0 (2026-03-29)
 
 ### Documentation & Code Quality Improvements / 文档和代码质量改进

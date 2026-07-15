@@ -1,0 +1,63 @@
+/* Battery & Power Graph - GNOME Shell styles / GNOME Shell 样式 */
+
+.bpg-panel-label {
+    font-weight: bold;
+}
+
+.bpg-title {
+    font-weight: bold;
+    font-size: 12pt;
+}
+
+.bpg-big-value {
+    font-family: monospace;
+    font-weight: bold;
+    font-size: 16pt;
+}
+
+.bpg-dim {
+    opacity: 0.7;
+    font-size: 9pt;
+}
+
+.bpg-tabs {
+    spacing: 4px;
+}
+
+.bpg-tab {
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-size: 9pt;
+}
+
+.bpg-tab-active {
+    background-color: rgba(128, 128, 128, 0.35);
+    font-weight: bold;
+}
+
+.bpg-graph {
+    background-color: rgba(128, 128, 128, 0.08);
+    border-radius: 8px;
+    border: 1px solid rgba(128, 128, 128, 0.2);
+}
+
+.bpg-stats {
+    spacing: 4px;
+}
+
+.bpg-stats-row {
+    spacing: 4px;
+}
+
+.bpg-card {
+    background-color: rgba(128, 128, 128, 0.08);
+    border: 1px solid rgba(128, 128, 128, 0.2);
+    border-radius: 6px;
+    padding: 6px 8px;
+}
+
+.bpg-stat-value {
+    font-family: monospace;
+    font-weight: bold;
+    font-size: 9pt;
+}

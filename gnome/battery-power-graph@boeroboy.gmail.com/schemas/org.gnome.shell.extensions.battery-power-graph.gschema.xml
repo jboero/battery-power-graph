@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.battery-power-graph"
+          path="/org/gnome/shell/extensions/battery-power-graph/">
+    <key name="refresh-interval" type="i">
+      <default>1</default>
+      <range min="1" max="300"/>
+      <summary>Refresh interval (seconds)</summary>
+      <description>How often to poll sysfs for battery data.</description>
+    </key>
+    <key name="history-minutes" type="i">
+      <default>10</default>
+      <range min="5" max="1440"/>
+      <summary>History duration (minutes)</summary>
+      <description>Rolling window shown in the graphs.</description>
+    </key>
+    <key name="show-battery-percentage" type="b">
+      <default>true</default>
+      <summary>Show battery percentage</summary>
+      <description>Show the battery percentage next to the panel icon.</description>
+    </key>
+    <key name="show-power-profile" type="b">
+      <default>true</default>
+      <summary>Show power profile controls</summary>
+      <description>Show the power-profiles-daemon switcher in the popup.</description>
+    </key>
+  </schema>
+</schemalist>

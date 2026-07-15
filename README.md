@@ -1,23 +1,31 @@
 # Battery & Power Graph
 
-A real-time battery level, power consumption, and temperature graphing widget for KDE Plasma 6.
+A real-time battery level, power consumption, and temperature graphing widget for **KDE Plasma 6** and **GNOME Shell 45+**.
 
 By John Boero and Claude Opus v4.6
 
 Vibe coded - WARNING use at your own risk.
 
 ![Plasma 6.0+](https://img.shields.io/badge/Plasma-6.0%2B-blue)
+![GNOME 45+](https://img.shields.io/badge/GNOME-45%2B-4a86cf)
 ![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen)
 ![QML](https://img.shields.io/badge/Built%20with-QML-orange)
+![GJS](https://img.shields.io/badge/Built%20with-GJS-green)
 
 ## Overview
 
-Battery & Power Graph fills a gap in the default Plasma desktop: there's no built-in way to graph your battery percentage, power draw, or battery temperature over time. This widget gives you rolling history graphs with a theme-aware UI that adapts to your Plasma color scheme.
+Battery & Power Graph fills a gap in the default desktop: there's no built-in way to graph your battery percentage, power draw, or battery temperature over time. This widget gives you rolling history graphs with a theme-aware UI that adapts to your desktop color scheme.
 
 It reads directly from the Linux kernel's `sysfs` interface — no external daemons, no `upower` dependency, no polling services. Just raw data from `/sys/class/power_supply/`.
-<<<<<<< HEAD
 
-An emoji font pack is requried to see buttons as in the screenshots:
+This repository is a monorepo with two native implementations sharing the same data model:
+
+| Directory | Desktop | Technology |
+|-----------|---------|------------|
+| [`plasmoid/`](plasmoid/) | KDE Plasma 6.0+ | QML plasmoid |
+| [`gnome/`](gnome/) | GNOME Shell 45+ | GJS extension |
+
+An emoji font pack is required to see buttons as in the screenshots:
 ```
 sudo dnf install google-noto-color-emoji-fonts
 ```
@@ -25,8 +33,6 @@ or
 ```
 sudo apt install fonts-noto-color-emoji
 ```
-=======
->>>>>>> aaebcee (docs: Add comprehensive bilingual comments and enhance code documentation)
 
 ## Features
 
@@ -36,12 +42,13 @@ sudo apt install fonts-noto-color-emoji
 - **Battery health indicator** — compares design capacity vs. current full capacity
 - **Temperature monitoring** — reads from sysfs BAT temp or thermal zone fallback
 - **Power profile switching** — integrated power-profiles-daemon controls (Saver/Balanced/Performance)
+- **TuneD profile switching** — optional tuned-adm profile selector when TuneD is present
 - **Smart time estimates** — time-to-empty and time-to-full calculations
 - **Cycle count display** — battery wear tracking
-- **System tray integration** — custom vertical battery icon with charge level, lightning bolt (charging), or plug (AC) indicators
-- **Theme-aware colors** — uses Kirigami semantic colors, adapts to light/dark themes
-- **Zero dependencies** — reads directly from sysfs; uses awk for math (no `bc` required)
-- **Configurable** — right-click widget → Configure for refresh interval, history duration, and power profile visibility
+- **Panel/tray integration** — custom battery icon with charge level and charging indication
+- **Theme-aware colors** — Kirigami semantic colors on Plasma, shell theme colors on GNOME
+- **Zero dependencies** — reads directly from sysfs
+- **Configurable** — refresh interval, history duration, percentage display, and power profile visibility
 
 ## Data Sources
 
@@ -63,23 +70,51 @@ If `power_now` is unavailable, watts are calculated from `voltage_now × current
 
 ## Installation
 
-### From .plasmoid file
+### Quick install (auto-detects your desktop)
+
+```bash
+./install.sh          # detects KDE or GNOME
+./install.sh --kde    # force the Plasma widget
+./install.sh --gnome  # force the GNOME extension
+```
+
+### KDE Plasma — from .plasmoid file
 
 ```bash
 kpackagetool6 -t Plasma/Applet --install battery-power-graph.plasmoid
 ```
 
-### From source
+### KDE Plasma — from source
 
 ```bash
-cd org.kde.plasma.batterymonitor-custom
-chmod +x install.sh
-./install.sh
+./plasmoid/install.sh
 ```
 
 Then right-click your desktop → **Add Widgets** → search **"Battery & Power Graph"**.
 
-### System Tray Replacement
+### GNOME Shell — from source
+
+```bash
+./gnome/install.sh
+```
+
+Then log out and back in (Wayland) or restart the shell with Alt+F2, `r` (X11), and enable:
+
+```bash
+gnome-extensions enable battery-power-graph@boeroboy.gmail.com
+```
+
+The indicator appears in the top bar; click it for the graphs:
+
+![GNOME Shell extension](gnome/screenshot.png)
+
+Configure via **Extensions** app or:
+
+```bash
+gnome-extensions prefs battery-power-graph@boeroboy.gmail.com
+```
+
+### System Tray Replacement (KDE)
 
 The widget declares itself as a battery provider. To replace the stock battery icon:
 
@@ -91,25 +126,36 @@ You may need to run `plasmashell --replace &` after first install for the altern
 
 ## Configuration
 
-Right-click the widget → **Configure...** to adjust:
+KDE: right-click the widget → **Configure...** · GNOME: **Extensions** app → gear icon
 
 | Setting | Default | Range | Description |
 |---------|---------|-------|-------------|
 | Refresh interval | 1 second | 1–300 seconds | How often to poll sysfs |
 | History duration | 10 minutes | 5–1440 minutes | Rolling window for graphs |
+| Battery percentage | On | On/Off | Show percentage next to the panel icon |
 | Power profile controls | On | On/Off | Show power profile switcher |
 
 ## Uninstall
+
+KDE Plasma:
 
 ```bash
 kpackagetool6 -t Plasma/Applet --remove org.kde.plasma.batterymonitor-custom
 ```
 
+GNOME Shell:
+
+```bash
+gnome-extensions uninstall battery-power-graph@boeroboy.gmail.com
+```
+
 ## Compatibility
 
 - **KDE Plasma 6.0+** (tested on 6.6.1)
+- **GNOME Shell 45–50** (ES module extensions; tested on 50.3)
 - **Linux kernel 4.x+** (requires sysfs power_supply interface)
 - **power-profiles-daemon** (optional, for profile switching)
+- **TuneD** (optional, for tuned profile switching)
 
 ## Troubleshooting
 
@@ -121,24 +167,36 @@ kpackagetool6 -t Plasma/Applet --remove org.kde.plasma.batterymonitor-custom
 
 **Power profile buttons not showing**: Install `power-profiles-daemon` and ensure the D-Bus service is running.
 
+**GNOME extension not listed after install**: The shell only scans for new extensions at startup — log out and back in, then `gnome-extensions enable battery-power-graph@boeroboy.gmail.com`.
+
 ## File Structure
 
 ```
-org.kde.plasma.batterymonitor-custom/
-├── metadata.json                    # Plasma 6 widget metadata
-├── contents/
-│   ├── config/
-│   │   ├── config.qml               # Config page registration
-│   │   └── main.xml                 # Config schema (defaults)
-│   ├── scripts/
-│   │   └── battery-poll.sh          # Shell script for sysfs reads
-│   └── ui/
-│       ├── main.qml                 # Main widget UI (~755 lines)
-│       └── configGeneral.qml        # Settings dialog
-├── install.sh                       # Installer with upgrade logic
+battery-power-graph/
+├── install.sh                       # Dispatcher: detects KDE/GNOME
+├── plasmoid/                        # KDE Plasma 6 widget
+│   ├── metadata.json                # Plasma 6 widget metadata
+│   ├── contents/
+│   │   ├── config/
+│   │   │   ├── config.qml           # Config page registration
+│   │   │   └── main.xml             # Config schema (defaults)
+│   │   ├── scripts/
+│   │   │   └── battery-poll.sh      # Shell script for sysfs reads
+│   │   └── ui/
+│   │       ├── main.qml             # Main widget UI
+│   │       └── configGeneral.qml    # Settings dialog
+│   └── install.sh                   # Plasma installer with upgrade logic
+├── gnome/                           # GNOME Shell extension
+│   ├── battery-power-graph@boeroboy.gmail.com/
+│   │   ├── metadata.json            # Extension metadata (GNOME 45+)
+│   │   ├── extension.js             # Indicator, popup, Cairo graphs
+│   │   ├── prefs.js                 # Preferences window (libadwaita)
+│   │   ├── stylesheet.css           # Shell theme styles
+│   │   └── schemas/                 # GSettings schema
+│   └── install.sh                   # GNOME installer
 ├── README.md
 ├── CHANGELOG.md
-└── LICENSE
+└── LICENSE.txt
 ```
 
 ## License
