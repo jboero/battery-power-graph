@@ -228,17 +228,49 @@ elif command -v gdbus >/dev/null 2>&1; then
     [ -z "$PPD_AVAIL" ] && [ -n "$PPD_PROFILE" ] && PPD_AVAIL="power-saver,balanced,performance"
 fi
 
-# TuneD profiles (tuned-adm) — use | separator since descriptions contain commas
-# TuneD 配置文件（tuned-adm）— 使用 | 分隔符，因为描述包含逗号
+# TuneD profiles — use | separator since descriptions contain commas
+# TuneD 配置文件 — 使用 | 分隔符，因为描述包含逗号
+#
+# Prefer the D-Bus API over shelling out to tuned-adm. tuned-adm spawns a Python
+# interpreter on every poll, and its PyGObject import can live-lock inside
+# CPython's cyclic GC (observed on Fedora 44 / python 3.14.6 / pygobject 3.56.3),
+# pinning a core until killed. busctl is a C binary and cannot hit that path.
+# tuned-adm is kept as a timeout-guarded fallback because it still works when the
+# daemon runs with --no-dbus or enable_dbus=0, which busctl cannot cover.
+# 优先使用 D-Bus API 而非调用 tuned-adm：tuned-adm 每次轮询都会启动一个 Python
+# 解释器，其 PyGObject 导入可能在 CPython 循环垃圾回收中活锁，占满一个核心。
+# busctl 是 C 程序，不存在此问题；保留 tuned-adm 作为带超时的回退方案。
 TUNED_PROFILE=""; TUNED_AVAIL=""
-if command -v tuned-adm >/dev/null 2>&1; then
-    # Get currently active TuneD profile
-    # 获取当前活动的 TuneD 配置文件
-    TUNED_PROFILE=$(tuned-adm active 2>/dev/null | grep -oP 'Current active profile: \K.*' || true)
-    # List all available TuneD profiles
-    # 列出所有可用的 TuneD 配置文件
-    TUNED_AVAIL=$(tuned-adm list 2>/dev/null | grep '^- ' | sed 's/^- //' | tr '\n' '|' | sed 's/|$//' || true)
+TUNED_DEST="com.redhat.tuned"; TUNED_OBJ="/Tuned"; TUNED_IFACE="com.redhat.tuned.control"
+
+if command -v busctl >/dev/null 2>&1; then
+    # active_profile returns: s "balanced"
+    # active_profile 返回：s "balanced"
+    TUNED_PROFILE=$(timeout 5 busctl --system call "$TUNED_DEST" "$TUNED_OBJ" "$TUNED_IFACE" \
+        active_profile 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
+    # profiles2 returns a(ss) — (name, description) pairs, all on one line. Re-emit as
+    # "name  - description" so the two-space-dash format main.qml expects is unchanged.
+    # profiles2 返回 a(ss) —（名称，描述）对，全部在一行。重新格式化为
+    # "name  - description"，以保持 main.qml 所需的双空格短横线格式不变。
+    TUNED_AVAIL=$(timeout 5 busctl --system call "$TUNED_DEST" "$TUNED_OBJ" "$TUNED_IFACE" \
+        profiles2 2>/dev/null | grep -o '"[^"]*"' | sed 's/^"//; s/"$//' \
+        | awk 'NR%2{name=$0; next} {printf "%s  - %s|", name, $0}' | sed 's/|$//')
 fi
+
+# Fall back to tuned-adm only if D-Bus gave us nothing. timeout bounds the GC
+# live-lock described above to 5s instead of an unbounded spin.
+# 仅当 D-Bus 无返回时回退到 tuned-adm；timeout 将上述活锁限制在 5 秒内。
+if command -v tuned-adm >/dev/null 2>&1; then
+    [ -z "$TUNED_PROFILE" ] && TUNED_PROFILE=$(timeout 5 tuned-adm active 2>/dev/null \
+        | grep -oP 'Current active profile: \K.*' || true)
+    [ -z "$TUNED_AVAIL" ] && TUNED_AVAIL=$(timeout 5 tuned-adm list 2>/dev/null \
+        | grep '^- ' | sed 's/^- //' | tr '\n' '|' | sed 's/|$//' || true)
+fi
+
+# Strip characters that would break the JSON string literals emitted below.
+# 移除会破坏下方 JSON 字符串字面量的字符。
+TUNED_PROFILE=$(printf '%s' "$TUNED_PROFILE" | tr -d '"\\')
+TUNED_AVAIL=$(printf '%s' "$TUNED_AVAIL" | tr -d '"\\')
 
 # Output all collected data as a JSON object
 # 将所有收集的数据作为 JSON 对象输出
