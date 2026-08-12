@@ -138,7 +138,20 @@ PlasmoidItem {
     readonly property string pollCommand: {
         // Locate the poll script in the plasmoid package
         var scriptDir = Qt.resolvedUrl("../scripts/battery-poll.sh").toString().replace("file://", "");
-        return "bash " + scriptDir;
+        // Outer backstop: the script normally finishes in ~0.1s. If anything it calls
+        // wedges, this caps the poll instead of leaving the DataSource waiting forever
+        // (which froze the displayed readings for 3 days once). GNU timeout puts the
+        // child in its own process group and signals the group, so a stuck grandchild
+        // is reaped too, not just bash. -k escalates to SIGKILL if SIGTERM is ignored.
+        //
+        // 20s sits above the script's own 18s worst case (6 external commands capped at
+        // 3s each), so the script wins the race and still emits degraded-but-valid JSON
+        // rather than being killed mid-write. This is the last line of defence, not the
+        // first — keep it above whatever the script's internal ceilings sum to.
+        // 外层保险：脚本正常约 0.1 秒完成。若其调用的命令卡死，此处限制单次轮询时长，
+        // 避免 DataSource 无限等待。GNU timeout 会向整个进程组发信号，故卡住的孙进程也会被回收。
+        // 20 秒高于脚本自身最坏情况的 18 秒，使脚本仍能输出降级但有效的 JSON。
+        return "timeout -k 2 20 bash " + scriptDir;
     }
 
 
@@ -315,10 +328,13 @@ PlasmoidItem {
         // Defense-in-depth: only accept names from the parsed available list before
         // building a shell command, so profile strings can't reach the shell unvetted.
         if (root.availableProfiles.indexOf(profileName) < 0) return;
+        // timeout on both branches: a wedged setter would otherwise pin a core
+        // indefinitely, same failure mode as the poll path.
+        // 两个分支都加超时：否则卡死的设置命令会一直占满一个核心。
         profileSetter.connectSource(
             "if command -v powerprofilesctl >/dev/null 2>&1; then " +
-            "powerprofilesctl set " + profileName + "; else " +
-            "gdbus call --system --dest net.hadess.PowerProfiles " +
+            "timeout -k 2 10 powerprofilesctl set " + profileName + "; else " +
+            "timeout -k 2 10 gdbus call --system --dest net.hadess.PowerProfiles " +
             "--object-path /net/hadess/PowerProfiles " +
             "--method org.freedesktop.DBus.Properties.Set net.hadess.PowerProfiles ActiveProfile " +
             "\"<string '" + profileName + "'>\"" +
@@ -339,7 +355,10 @@ PlasmoidItem {
     function setTunedProfile(profileName) {
         // Defense-in-depth: same whitelist pattern as setProfile.
         if (root.tunedProfileNames.indexOf(profileName) < 0) return;
-        tunedSetter.connectSource("tuned-adm profile " + profileName);
+        // Longer ceiling than the read paths: applying a TuneD profile legitimately
+        // takes several seconds, so 30s avoids killing a switch that is still working.
+        // 比读取路径更长的上限：应用 TuneD 配置本身需要数秒，30 秒可避免中断正常切换。
+        tunedSetter.connectSource("timeout -k 5 30 tuned-adm profile " + profileName);
     }
 
     // ── Timer ────────────────────────────────────────────────────────

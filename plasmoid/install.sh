@@ -13,7 +13,7 @@ echo ""
 
 # Check for Plasma 6
 if command -v plasmashell &>/dev/null; then
-    echo "✓ Detected: $(plasmashell --version 2>/dev/null)"
+    echo "✓ Detected: $(timeout 5 plasmashell --version 2>/dev/null)"
 else
     echo "⚠ plasmashell not found."
 fi

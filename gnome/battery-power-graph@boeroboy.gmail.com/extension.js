@@ -259,17 +259,52 @@ function pollBattery() {
     return data;
 }
 
-function runCommand(argv) {
+// Run a command and resolve with its stdout, or '' on any failure.
+//
+// The timeout is not optional garnish: `tuned-adm` and `powerprofilesctl` are
+// Python scripts, and their interpreter start-up can live-lock inside CPython's
+// cyclic GC while importing PyGObject, pinning a core until killed. Without a
+// ceiling the promise never settles and the subprocess spins forever. force_exit()
+// sends SIGKILL, which a process wedged in that state still cannot ignore.
+// 超时并非可选项：tuned-adm 与 powerprofilesctl 均为 Python 脚本，其解释器启动时
+// 可能在 CPython 循环垃圾回收中活锁并占满一个核心。没有上限时 Promise 永不结算。
+function runCommand(argv, timeoutSec = 5) {
     return new Promise(resolve => {
         try {
             const proc = Gio.Subprocess.new(argv,
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+
+            // Guard against both callbacks firing / 防止两个回调重复结算
+            let settled = false;
+            let timeoutId = 0;
+            const settle = value => {
+                if (settled)
+                    return;
+                settled = true;
+                if (timeoutId) {
+                    GLib.source_remove(timeoutId);
+                    timeoutId = 0;
+                }
+                resolve(value);
+            };
+
+            timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, timeoutSec, () => {
+                timeoutId = 0;
+                try {
+                    proc.force_exit();
+                } catch {
+                    // Already gone / 进程已退出
+                }
+                settle('');
+                return GLib.SOURCE_REMOVE;
+            });
+
             proc.communicate_utf8_async(null, null, (p, res) => {
                 try {
                     const [, stdout] = p.communicate_utf8_finish(res);
-                    resolve(stdout ?? '');
+                    settle(stdout ?? '');
                 } catch {
-                    resolve('');
+                    settle('');
                 }
             });
         } catch {
@@ -836,7 +871,9 @@ class BatteryGraphIndicator extends PanelMenu.Button {
                 // 白名单检查：只有从 `tuned-adm list` 解析的名称才会传给子进程。
                 if (!this._tunedProfiles.some(p => p.name === profile.name))
                     return;
-                runCommand(['tuned-adm', 'profile', profile.name])
+                // 30s rather than the default 5s: applying a profile legitimately
+                // takes several seconds. / 30 秒而非默认 5 秒：应用配置本身需要数秒。
+                runCommand(['tuned-adm', 'profile', profile.name], 30)
                     .then(() => this._refreshTuned(false));
             });
             this._tunedSub.menu.addMenuItem(item);

@@ -212,17 +212,21 @@ done
 PPD_PROFILE=""; PPD_AVAIL=""
 if command -v powerprofilesctl >/dev/null 2>&1; then
     # Use powerprofilesctl CLI tool (preferred method)
+    # powerprofilesctl is a Python script, so it carries the same interpreter
+    # start-up hang risk documented in the TuneD block below — hence timeout.
     # 使用 powerprofilesctl CLI 工具（首选方法）
-    PPD_PROFILE=$(powerprofilesctl get 2>/dev/null)
-    PPD_AVAIL=$(powerprofilesctl list 2>/dev/null | grep -oE '^\*?\s*(performance|balanced|power-saver):' | sed 's/[* :]//g' | tr '\n' ',' | sed 's/,$//')
+    # powerprofilesctl 是 Python 脚本，与下方 TuneD 部分记录的解释器启动挂起风险相同，故加超时。
+    PPD_PROFILE=$(timeout 3 powerprofilesctl get 2>/dev/null)
+    PPD_AVAIL=$(timeout 3 powerprofilesctl list 2>/dev/null | grep -oE '^\*?\s*(performance|balanced|power-saver):' | sed 's/[* :]//g' | tr '\n' ',' | sed 's/,$//')
     # Fallback to standard profiles if detection fails but service is running
     # 如果检测失败但服务正在运行，回退到标准配置文件
     [ -z "$PPD_AVAIL" ] && [ -n "$PPD_PROFILE" ] && PPD_AVAIL="power-saver,balanced,performance"
 elif command -v gdbus >/dev/null 2>&1; then
     # Use D-Bus directly via gdbus (fallback method)
     # 通过 gdbus 直接使用 D-Bus（回退方法）
-    PPD_PROFILE=$(gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles ActiveProfile 2>/dev/null | grep -oE '(performance|balanced|power-saver)')
-    PPD_AVAIL=$(gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles Profiles 2>/dev/null | grep -oE '(performance|balanced|power-saver)' | sort -u | tr '\n' ',' | sed 's/,$//')
+    # timeout guards against a hung or unresponsive system bus / 超时可防止系统总线无响应时挂起
+    PPD_PROFILE=$(timeout 3 gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles ActiveProfile 2>/dev/null | grep -oE '(performance|balanced|power-saver)')
+    PPD_AVAIL=$(timeout 3 gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles Profiles 2>/dev/null | grep -oE '(performance|balanced|power-saver)' | sort -u | tr '\n' ',' | sed 's/,$//')
     # Fallback to standard profiles if detection fails but service is running
     # 如果检测失败但服务正在运行，回退到标准配置文件
     [ -z "$PPD_AVAIL" ] && [ -n "$PPD_PROFILE" ] && PPD_AVAIL="power-saver,balanced,performance"
@@ -246,24 +250,32 @@ TUNED_DEST="com.redhat.tuned"; TUNED_OBJ="/Tuned"; TUNED_IFACE="com.redhat.tuned
 if command -v busctl >/dev/null 2>&1; then
     # active_profile returns: s "balanced"
     # active_profile 返回：s "balanced"
-    TUNED_PROFILE=$(timeout 5 busctl --system call "$TUNED_DEST" "$TUNED_OBJ" "$TUNED_IFACE" \
+    TUNED_PROFILE=$(timeout 3 busctl --system call "$TUNED_DEST" "$TUNED_OBJ" "$TUNED_IFACE" \
         active_profile 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
     # profiles2 returns a(ss) — (name, description) pairs, all on one line. Re-emit as
     # "name  - description" so the two-space-dash format main.qml expects is unchanged.
     # profiles2 返回 a(ss) —（名称，描述）对，全部在一行。重新格式化为
     # "name  - description"，以保持 main.qml 所需的双空格短横线格式不变。
-    TUNED_AVAIL=$(timeout 5 busctl --system call "$TUNED_DEST" "$TUNED_OBJ" "$TUNED_IFACE" \
+    TUNED_AVAIL=$(timeout 3 busctl --system call "$TUNED_DEST" "$TUNED_OBJ" "$TUNED_IFACE" \
         profiles2 2>/dev/null | grep -o '"[^"]*"' | sed 's/^"//; s/"$//' \
         | awk 'NR%2{name=$0; next} {printf "%s  - %s|", name, $0}' | sed 's/|$//')
 fi
 
 # Fall back to tuned-adm only if D-Bus gave us nothing. timeout bounds the GC
-# live-lock described above to 5s instead of an unbounded spin.
-# 仅当 D-Bus 无返回时回退到 tuned-adm；timeout 将上述活锁限制在 5 秒内。
+# live-lock described above to 3s instead of an unbounded spin.
+#
+# Every external command in this script is capped at 3s. Worst case is 6 sequential
+# stalls (2 power-profiles + 2 busctl + 2 tuned-adm) = 18s, which is deliberately
+# under the outer `timeout` main.qml wraps this script in — so even with every power
+# daemon hung, the script still emits valid JSON and the battery/RAPL readings
+# (plain sysfs reads) survive. Raise the outer ceiling if you raise these.
+# 仅当 D-Bus 无返回时回退到 tuned-adm；timeout 将上述活锁限制在 3 秒内。
+# 本脚本所有外部命令均限制为 3 秒，最坏情况为 6 次串行阻塞 = 18 秒，
+# 刻意低于 main.qml 施加的外层超时，以确保仍能输出有效 JSON。
 if command -v tuned-adm >/dev/null 2>&1; then
-    [ -z "$TUNED_PROFILE" ] && TUNED_PROFILE=$(timeout 5 tuned-adm active 2>/dev/null \
+    [ -z "$TUNED_PROFILE" ] && TUNED_PROFILE=$(timeout 3 tuned-adm active 2>/dev/null \
         | grep -oP 'Current active profile: \K.*' || true)
-    [ -z "$TUNED_AVAIL" ] && TUNED_AVAIL=$(timeout 5 tuned-adm list 2>/dev/null \
+    [ -z "$TUNED_AVAIL" ] && TUNED_AVAIL=$(timeout 3 tuned-adm list 2>/dev/null \
         | grep '^- ' | sed 's/^- //' | tr '\n' '|' | sed 's/|$//' || true)
 fi
 

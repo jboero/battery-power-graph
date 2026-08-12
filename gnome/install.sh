@@ -14,7 +14,7 @@ echo ""
 
 # Check for GNOME Shell 45+
 if command -v gnome-shell &>/dev/null; then
-    GNOME_VERSION=$(gnome-shell --version | grep -oE '[0-9]+' | head -1)
+    GNOME_VERSION=$(timeout 5 gnome-shell --version | grep -oE '[0-9]+' | head -1)
     echo "✓ Detected: GNOME Shell $GNOME_VERSION"
     if [ "$GNOME_VERSION" -lt 45 ] 2>/dev/null; then
         echo "⚠ This extension requires GNOME Shell 45 or later."
