@@ -315,14 +315,14 @@ PlasmoidItem {
         // Defense-in-depth: only accept names from the parsed available list before
         // building a shell command, so profile strings can't reach the shell unvetted.
         if (root.availableProfiles.indexOf(profileName) < 0) return;
+        // gdbus first: powerprofilesctl is Python and can segfault on exit (#7)
         profileSetter.connectSource(
-            "if command -v powerprofilesctl >/dev/null 2>&1; then " +
-            "powerprofilesctl set " + profileName + "; else " +
+            "if command -v gdbus >/dev/null 2>&1; then " +
             "gdbus call --system --dest net.hadess.PowerProfiles " +
             "--object-path /net/hadess/PowerProfiles " +
             "--method org.freedesktop.DBus.Properties.Set net.hadess.PowerProfiles ActiveProfile " +
             "\"<string '" + profileName + "'>\"" +
-            "; fi");
+            "; else powerprofilesctl set " + profileName + "; fi");
     }
 
     // ── TuneD profile setter (requires root via pkexec) ──────────────

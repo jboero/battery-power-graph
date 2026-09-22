@@ -82,7 +82,7 @@ Note: No version numbers on imports (Plasma 6 style).
 
 **Temperature graph**: Uses `minVal = 20` (not 0) to avoid wasting space below typical operating temps. Auto-scales: `maxTempSeen = ceil(currentTemp/10)*10 + 10`. Color thresholds: ≤35°C green (cool), 35-45°C orange (warm), >45°C red (hot).
 
-**Power profile switching**: Detects `powerprofilesctl` CLI or falls back to `gdbus` D-Bus calls to `net.hadess.PowerProfiles`. Displays Saver/Balanced/Performance buttons. Uses a separate `Plasma5Support.DataSource` instance (`profileSetter`) to run `powerprofilesctl set <profile>` without colliding with the poll source.
+**Power profile switching**: Uses `gdbus` D-Bus calls to `net.hadess.PowerProfiles`, falling back to the `powerprofilesctl` CLI (which is Python and can segfault on exit, #7). Displays Saver/Balanced/Performance buttons. Uses a separate `Plasma5Support.DataSource` instance (`profileSetter`) to set the profile without colliding with the poll source.
 
 **Compact icon**: Canvas-drawn vertical (AA cell style) battery. Terminal nub on top (30% width, 6% height), main body (70% width, 82% height) with rounded corners. Fill level grows upward. Line width: `Math.max(1.5, w * 0.07)`. Outline uses `Kirigami.Theme.textColor`.
 

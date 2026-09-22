@@ -4,7 +4,8 @@
  *
  * GNOME port of the KDE Plasma widget in ../../plasmoid/.
  * Reads battery data directly from Linux sysfs (/sys/class/power_supply)
- * and RAPL energy counters (/sys/class/powercap), and renders rolling
+ * and RAPL energy counters (/sys/class/powercap), falls back to UPower for
+ * USB UPSes that have no sysfs entry, and renders rolling
  * history graphs with Cairo.
  * 此扩展是 KDE Plasma 小部件的 GNOME 移植版本。
  * 直接从 Linux sysfs 读取电池数据和 RAPL 能量计数器，
@@ -58,6 +59,40 @@ const PPD_IFACE = `
   </interface>
 </node>`;
 const PowerProfilesProxy = Gio.DBusProxy.makeProxyWrapper(PPD_IFACE);
+
+// UPower, for USB HID UPSes (#8): upowerd drives them through hiddev, so they
+// never appear in /sys/class/power_supply. Devices are named ups_<native>.
+// UPower，用于 USB HID UPS（#8）：upowerd 通过 hiddev 驱动它们，
+// 因此不会出现在 /sys/class/power_supply 中。设备命名为 ups_<native>。
+const UPOWER_BUS_NAME = 'org.freedesktop.UPower';
+const UPOWER_OBJECT_PATH = '/org/freedesktop/UPower';
+const UPOWER_IFACE = `
+<node>
+  <interface name="org.freedesktop.UPower">
+    <method name="EnumerateDevices">
+      <arg name="devices" type="ao" direction="out"/>
+    </method>
+    <signal name="DeviceAdded"><arg name="device" type="o"/></signal>
+    <signal name="DeviceRemoved"><arg name="device" type="o"/></signal>
+  </interface>
+</node>`;
+const UPowerProxy = Gio.DBusProxy.makeProxyWrapper(UPOWER_IFACE);
+const UPOWER_DEVICE_IFACE = `
+<node>
+  <interface name="org.freedesktop.UPower.Device">
+    <property name="IsPresent" type="b" access="read"/>
+    <property name="Percentage" type="d" access="read"/>
+    <property name="State" type="u" access="read"/>
+    <property name="EnergyRate" type="d" access="read"/>
+    <property name="EnergyFull" type="d" access="read"/>
+    <property name="EnergyFullDesign" type="d" access="read"/>
+    <property name="Temperature" type="d" access="read"/>
+    <property name="ChargeCycles" type="i" access="read"/>
+    <property name="TimeToEmpty" type="x" access="read"/>
+    <property name="TimeToFull" type="x" access="read"/>
+  </interface>
+</node>`;
+const UPowerDeviceProxy = Gio.DBusProxy.makeProxyWrapper(UPOWER_DEVICE_IFACE);
 
 // Unicode profile glyphs — widely supported, no color-emoji font required (#6)
 // Unicode 配置文件字形 — 广泛支持，无需彩色表情字体（#6）
@@ -172,7 +207,7 @@ function readRapl() {
 
 // Collect one sample — a direct port of plasmoid/contents/scripts/battery-poll.sh
 // 采集一次样本 — battery-poll.sh 的直接移植
-function pollBattery() {
+function pollBattery(ups = null) {
     const data = {
         pct: -1, watts: 0, charging: false, acOnline: false,
         hasBattery: false, status: 'Unknown', timeToEmpty: '', timeToFull: '',
@@ -253,10 +288,45 @@ function pollBattery() {
         }
     }
 
+    if (!bat && ups)
+        readUps(ups, data);
+
     if (ac)
         data.acOnline = readNum(`${ac}/online`) === 1;
 
     return data;
+}
+
+// Fill a sample from a UPower UPS device's cached properties (#8).
+// Mirrors the UPS fallback in battery-poll.sh.
+// 从 UPower UPS 设备的缓存属性填充样本（#8），与 battery-poll.sh 中的回退一致。
+function readUps(ups, data) {
+    if (!ups.IsPresent)
+        return;
+    data.hasBattery = true;
+    data.pct = Math.round(ups.Percentage);
+    // UPower states: 1 charging, 2 discharging, 3 empty, 4 fully charged,
+    // 5 pending charge, 6 pending discharge
+    // UPower 状态：1 充电、2 放电、3 耗尽、4 充满、5 等待充电、6 等待放电
+    const state = ups.State;
+    data.status = {1: 'Charging', 2: 'Discharging', 3: 'Discharging',
+        4: 'Full', 5: 'Not charging', 6: 'Not charging'}[state] ?? 'Unknown';
+    data.charging = state === 1;
+    // A UPS is on mains unless it is running from its battery
+    // 除非 UPS 正在使用电池供电，否则视为市电在线
+    data.acOnline = data.status !== 'Discharging';
+    data.watts = ups.EnergyRate ?? 0;
+    data.designCapacity = ups.EnergyFullDesign ?? 0;
+    data.fullCapacity = ups.EnergyFull ?? 0;
+    if (ups.Temperature > 0)
+        data.temp = ups.Temperature;
+    if (ups.ChargeCycles > 0)
+        data.cycleCount = ups.ChargeCycles;
+    // Times are in seconds; 0 means unknown / 时间单位为秒；0 表示未知
+    if (data.status === 'Discharging' && ups.TimeToEmpty >= 60)
+        data.timeToEmpty = formatMinutes(Math.floor(ups.TimeToEmpty / 60));
+    if (data.charging && ups.TimeToFull >= 60)
+        data.timeToFull = formatMinutes(Math.floor(ups.TimeToFull / 60));
 }
 
 function runCommand(argv) {
@@ -315,6 +385,7 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._settings = extension.getSettings();
 
         // ── Data state / 数据状态 ────────────────────────────────
+        this._upsProxy = null;
         this._data = pollBattery();
         this._pollCounter = 0;
         this._batteryHistory = [];
@@ -337,6 +408,10 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._ppdProxy = null;
         this._ppdChangedId = 0;
 
+        // UPower UPS fallback state / UPower UPS 回退状态
+        this._upowerProxy = null;
+        this._upowerSignalIds = [];
+
         // TuneD state / TuneD 状态
         this._tunedAvailable = GLib.find_program_in_path('tuned-adm') !== null;
         this._tunedProfile = '';
@@ -346,6 +421,7 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         this._buildPanel();
         this._buildMenu();
         this._initPowerProfiles();
+        this._initUps();
         if (this._tunedAvailable)
             this._refreshTuned(true);
 
@@ -392,6 +468,11 @@ class BatteryGraphIndicator extends PanelMenu.Button {
             this._ppdChangedId = 0;
         }
         this._ppdProxy = null;
+        for (const id of this._upowerSignalIds)
+            this._upowerProxy?.disconnectSignal(id);
+        this._upowerSignalIds = [];
+        this._upowerProxy = null;
+        this._upsProxy = null;
         this._settings = null;
     }
 
@@ -728,6 +809,51 @@ class BatteryGraphIndicator extends PanelMenu.Button {
         }
     }
 
+    // ── UPower UPS fallback (#8) / UPower UPS 回退 ──────────────
+    // Only consulted when there's no BAT* in sysfs. Proxies are async and
+    // property-cached, so polling never blocks the shell on D-Bus.
+    // 仅在 sysfs 中没有 BAT* 时使用。代理为异步且缓存属性，轮询不会阻塞 Shell。
+    _initUps() {
+        try {
+            this._upowerProxy = new UPowerProxy(Gio.DBus.system,
+                UPOWER_BUS_NAME, UPOWER_OBJECT_PATH, (proxy, error) => {
+                    if (this._destroyed || error)
+                        return;
+                    this._upowerSignalIds = [
+                        proxy.connectSignal('DeviceAdded', () => this._findUps()),
+                        proxy.connectSignal('DeviceRemoved', () => this._findUps()),
+                    ];
+                    this._findUps();
+                });
+        } catch {
+            this._upowerProxy = null;
+        }
+    }
+
+    _findUps() {
+        this._upowerProxy?.EnumerateDevicesRemote((result, error) => {
+            if (this._destroyed || error)
+                return;
+            const [devices] = result;
+            const path = devices.find(p => p.split('/').pop().startsWith('ups_'));
+            if (path === this._upsProxy?.g_object_path)
+                return;
+            if (!path) {
+                this._upsProxy = null;
+                return;
+            }
+            try {
+                new UPowerDeviceProxy(Gio.DBus.system, UPOWER_BUS_NAME, path,
+                    (proxy, err) => {
+                        if (!this._destroyed && !err)
+                            this._upsProxy = proxy;
+                    });
+            } catch {
+                this._upsProxy = null;
+            }
+        });
+    }
+
     _ppdActiveProfile() {
         try {
             return this._ppdProxy?.ActiveProfile ?? '';
@@ -886,7 +1012,7 @@ class BatteryGraphIndicator extends PanelMenu.Button {
     }
 
     _poll() {
-        this._data = pollBattery();
+        this._data = pollBattery(this._upsProxy);
         const d = this._data;
         const max = this._maxDataPoints;
 
