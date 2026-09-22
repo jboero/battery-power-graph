@@ -14,7 +14,8 @@
 #   - /sys/class/power_supply/BAT* - Battery information / 电池信息
 #   - /sys/class/power_supply/AC*  - AC adapter status / 电源适配器状态
 #   - /sys/class/thermal/thermal_zone* - Temperature sensors / 温度传感器
-#   - powerprofilesctl / tuned-adm - Power management profiles / 电源管理配置文件
+#   - power-profiles-daemon (D-Bus) / tuned-adm - Power management profiles / 电源管理配置文件
+#   - UPower D-Bus (ups_* devices) - USB UPS fallback when no BAT* / 无 BAT* 时的 USB UPS 回退
 #
 # Output Format / 输出格式:
 #   JSON object with fields: battery_pct, power_watts, charging, ac_online,
@@ -171,6 +172,51 @@ if [ -n "$BAT" ]; then
     fi
 fi
 
+# UPS fallback (#8): USB HID UPSes are driven by upowerd through hiddev and never
+# appear in /sys/class/power_supply, so ask UPower over D-Bus when there's no BAT*.
+# UPower names these devices ups_<native>, e.g. /org/freedesktop/UPower/devices/ups_hiddev0.
+# UPS 回退（#8）：USB HID UPS 由 upowerd 通过 hiddev 驱动，不会出现在
+# /sys/class/power_supply 中，因此在没有 BAT* 时通过 D-Bus 查询 UPower。
+if [ -z "$BAT" ] && command -v gdbus >/dev/null 2>&1; then
+    UPS=$(gdbus call --system --dest org.freedesktop.UPower --object-path /org/freedesktop/UPower \
+        --method org.freedesktop.UPower.EnumerateDevices 2>/dev/null | grep -oE "/org/freedesktop/UPower/devices/ups_[A-Za-z0-9_]+" | head -n1)
+    if [ -n "$UPS" ]; then
+        PROPS=$(gdbus call --system --dest org.freedesktop.UPower --object-path "$UPS" \
+            --method org.freedesktop.DBus.Properties.GetAll org.freedesktop.UPower.Device 2>/dev/null)
+        # Extract one property's value from GVariant text, e.g. 'Percentage': <87.0>
+        # 从 GVariant 文本中提取单个属性值
+        upprop() { printf '%s' "$PROPS" | grep -oE "'$1': <[^>]*>" | sed -E 's/.*<(uint32 |int64 |uint64 )?//; s/>$//'; }
+        if [ "$(upprop IsPresent)" = "true" ]; then
+            HAS_BATTERY=true
+            PCT=$(awk "BEGIN{printf \"%d\", $(upprop Percentage)+0.5}")
+            # UPower states: 1 charging, 2 discharging, 3 empty, 4 fully charged,
+            # 5 pending charge, 6 pending discharge
+            # UPower 状态：1 充电、2 放电、3 耗尽、4 充满、5 等待充电、6 等待放电
+            case "$(upprop State)" in
+                1) STATUS="Charging"; CHARGING=true ;;
+                2|3) STATUS="Discharging" ;;
+                4) STATUS="Full" ;;
+                5|6) STATUS="Not charging" ;;
+            esac
+            # A UPS is on mains unless it is running from its battery
+            # 除非 UPS 正在使用电池供电，否则视为市电在线
+            [ "$STATUS" != "Discharging" ] && AC_ON=true
+            WATTS=$(awk "BEGIN{printf \"%.2f\", $(upprop EnergyRate)+0}")
+            DCAP=$(awk "BEGIN{printf \"%d\", $(upprop EnergyFullDesign)*1000000}")   # Wh → µWh
+            FCAP=$(awk "BEGIN{printf \"%d\", $(upprop EnergyFull)*1000000}")
+            RAW_TEMP=$(upprop Temperature)
+            awk "BEGIN{exit !($RAW_TEMP > 0)}" && TEMP=$(awk "BEGIN{printf \"%.1f\", $RAW_TEMP}")
+            RAW_CYCLES=$(upprop ChargeCycles)
+            [ "$RAW_CYCLES" -gt 0 ] 2>/dev/null && CYCLES=$RAW_CYCLES
+            # Times are in seconds; 0 means unknown / 时间单位为秒；0 表示未知
+            SECS=$(upprop TimeToEmpty)
+            [ "$STATUS" = "Discharging" ] && [ "$SECS" -ge 60 ] 2>/dev/null && MINS=$((SECS/60)) && TTE="$((MINS/60))h $((MINS%60))m"
+            SECS=$(upprop TimeToFull)
+            [ "$CHARGING" = "true" ] && [ "$SECS" -ge 60 ] 2>/dev/null && MINS=$((SECS/60)) && TTF="$((MINS/60))h $((MINS%60))m"
+        fi
+    fi
+fi
+
 # Read both RAPL domains — QML picks which one to display based on user config.
 for d in /sys/class/powercap/intel-rapl:*/; do
     [ -d "$d" ] || continue
@@ -210,23 +256,24 @@ done
 # Get power-profiles-daemon profile information
 # 获取 power-profiles-daemon 配置文件信息
 PPD_PROFILE=""; PPD_AVAIL=""
-if command -v powerprofilesctl >/dev/null 2>&1; then
-    # Use powerprofilesctl CLI tool (preferred method)
-    # 使用 powerprofilesctl CLI 工具（首选方法）
+# Query D-Bus with gdbus rather than powerprofilesctl (#7): powerprofilesctl is a
+# Python script, and on Python 3.14 + pygobject it intermittently segfaults on
+# exit. Polled every second, that becomes a steady stream of crash popups.
+# 使用 gdbus 而不是 powerprofilesctl 查询 D-Bus（#7）：powerprofilesctl 是 Python
+# 脚本，在 Python 3.14 + pygobject 上退出时偶发段错误，每秒轮询会导致频繁的崩溃弹窗。
+if command -v gdbus >/dev/null 2>&1; then
+    PPD_PROFILE=$(gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles ActiveProfile 2>/dev/null | grep -oE '(performance|balanced|power-saver)')
+    # Keep the daemon's order (saver → performance) for the buttons; dedupe without sorting
+    # 保持守护进程的顺序（节能 → 性能）用于按钮；去重但不排序
+    PPD_AVAIL=$(gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles Profiles 2>/dev/null | grep -oE "'(performance|balanced|power-saver)'" | tr -d "'" | awk '!seen[$0]++' | tr '\n' ',' | sed 's/,$//')
+elif command -v powerprofilesctl >/dev/null 2>&1; then
+    # Fallback: powerprofilesctl CLI tool / 回退：powerprofilesctl CLI 工具
     PPD_PROFILE=$(powerprofilesctl get 2>/dev/null)
     PPD_AVAIL=$(powerprofilesctl list 2>/dev/null | grep -oE '^\*?\s*(performance|balanced|power-saver):' | sed 's/[* :]//g' | tr '\n' ',' | sed 's/,$//')
-    # Fallback to standard profiles if detection fails but service is running
-    # 如果检测失败但服务正在运行，回退到标准配置文件
-    [ -z "$PPD_AVAIL" ] && [ -n "$PPD_PROFILE" ] && PPD_AVAIL="power-saver,balanced,performance"
-elif command -v gdbus >/dev/null 2>&1; then
-    # Use D-Bus directly via gdbus (fallback method)
-    # 通过 gdbus 直接使用 D-Bus（回退方法）
-    PPD_PROFILE=$(gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles ActiveProfile 2>/dev/null | grep -oE '(performance|balanced|power-saver)')
-    PPD_AVAIL=$(gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles --method org.freedesktop.DBus.Properties.Get net.hadess.PowerProfiles Profiles 2>/dev/null | grep -oE '(performance|balanced|power-saver)' | sort -u | tr '\n' ',' | sed 's/,$//')
-    # Fallback to standard profiles if detection fails but service is running
-    # 如果检测失败但服务正在运行，回退到标准配置文件
-    [ -z "$PPD_AVAIL" ] && [ -n "$PPD_PROFILE" ] && PPD_AVAIL="power-saver,balanced,performance"
 fi
+# Fallback to standard profiles if detection fails but service is running
+# 如果检测失败但服务正在运行，回退到标准配置文件
+[ -z "$PPD_AVAIL" ] && [ -n "$PPD_PROFILE" ] && PPD_AVAIL="power-saver,balanced,performance"
 
 # TuneD profiles (tuned-adm) — use | separator since descriptions contain commas
 # TuneD 配置文件（tuned-adm）— 使用 | 分隔符，因为描述包含逗号

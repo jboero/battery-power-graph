@@ -60,8 +60,11 @@ This repository is a monorepo with two native implementations sharing the same d
 | `/sys/class/power_supply/AC*/online` | AC adapter status |
 | `/sys/class/thermal/thermal_zone*/temp` | Thermal zone fallback for temperature |
 | `/sys/class/powercap/intel-rapl:*/energy_uj` | RAPL system/package energy counters (optional; root-locked on modern kernels) |
+| UPower D-Bus (`org.freedesktop.UPower`, `ups_*` devices) | USB UPS fallback when there is no `BAT*` in sysfs |
 
 If `power_now` is unavailable, watts are calculated from `voltage_now × current_now`.
+
+USB HID UPSes (e.g. APC Smart-UPS) are driven by `upowerd` and never appear in `/sys/class/power_supply`. When no `BAT*` exists, the widget reads the first `ups_*` device from UPower instead: charge %, charging/on-battery state, and runtime while on battery. Most UPSes don't report power draw, temperature, or capacity, so those show N/A.
 
 ## Installation
 

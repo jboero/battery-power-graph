@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fix: python crash popups from powerprofilesctl / 修复：powerprofilesctl 导致的 Python 崩溃弹窗 (#7)
+- Plasma now reads and sets power profiles over D-Bus with `gdbus` first, falling back to `powerprofilesctl` only when `gdbus` is missing. `powerprofilesctl` is a Python script that intermittently segfaults on exit under Python 3.14 + pygobject; spawned twice per poll, that produced a steady stream of crash reports
+- Power profile buttons keep the daemon's order (Saver / Balanced / Performance) on the D-Bus path instead of being sorted alphabetically
+- Plasma 现在优先通过 `gdbus` 读取和设置电源配置文件，仅在缺少 `gdbus` 时回退到 `powerprofilesctl`
+
+### USB UPS support via UPower / 通过 UPower 支持 USB UPS (#8)
+- Hosts with no `BAT*` in sysfs now fall back to the first UPower `ups_*` device (USB HID UPSes such as APC Smart-UPS are driven by `upowerd` via hiddev and never appear in `/sys/class/power_supply`)
+- Reports charge %, charging / on-battery state, and runtime while on battery; power, temperature, capacity and cycles are shown when the UPS provides them
+- Plasma: `battery-poll.sh` queries UPower with `gdbus`; GNOME: async, property-cached D-Bus proxies so polling never blocks the shell
+- 没有 `BAT*` 的主机现在会回退到 UPower 的第一个 `ups_*` 设备
+
 ## 1.5.0 (2026-07-15)
 
 ### GNOME Shell Support & Monorepo / GNOME Shell 支持与单一仓库
