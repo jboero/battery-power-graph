@@ -33,6 +33,22 @@ for d in /sys/class/power_supply/BAT*; do [ -d "$d" ] && BAT="$d" && break; done
 AC=""
 for d in /sys/class/power_supply/AC* /sys/class/power_supply/ADP*; do [ -d "$d" ] && AC="$d" && break; done
 
+# Fallback: some third-party/replacement batteries (e.g. non-OEM cells) don't
+# populate power_now/current_now/voltage_now via ACPI/sysfs. upower estimates
+# the instantaneous rate independently, so we use it as a last resort.
+# Note: upower's numeric output is locale-formatted (e.g. "9,38119" under
+# pl_PL), so we normalize the decimal separator before feeding it to awk.
+get_upower_rate() {
+    local dev rate
+    command -v upower >/dev/null 2>&1 || return 1
+    dev=$(upower -e 2>/dev/null | grep -m1 'BAT')
+    [ -z "$dev" ] && return 1
+    rate=$(upower -i "$dev" 2>/dev/null | awk '/energy-rate/ {print $2; exit}')
+    [ -z "$rate" ] && return 1
+    rate=${rate//,/.}
+    echo "$rate"
+}
+
 # Initialize variables with default values
 # 初始化变量及默认值
 PCT=-1; WATTS=0; CHARGING=false; AC_ON=false; STATUS="Unknown"
@@ -79,6 +95,13 @@ if [ -n "$BAT" ]; then
         # Convert: (μV × μA) ÷ 1,000,000,000,000 = W
         # 转换：(μV × μA) ÷ 1,000,000,000,000 = W
         WATTS=$(awk "BEGIN{printf \"%.2f\", $VOLT*$CURR/1000000000000}")
+    else
+        # sysfs gave us nothing usable — fall back to upower's own rate estimate.
+        # 无法从 sysfs 获取有效数据 —— 回退到 upower 自身的功率估算
+        UPOWER_RATE=$(get_upower_rate)
+        if [ -n "$UPOWER_RATE" ]; then
+            WATTS=$(awk "BEGIN{printf \"%.2f\", $UPOWER_RATE}")
+        fi
     fi
     
     # Read battery capacity information
